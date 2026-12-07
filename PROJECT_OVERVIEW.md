@@ -7,6 +7,10 @@
 > 2026-11-04 维护交接：安装、使用、启动、断线恢复与回滚见 [docs/HANDOFF.md](docs/HANDOFF.md)。
 > 默认 native-v2.1（GLM、独立任务进程、正式四文件）；下文旧位置流程描述仅适用于兼容模式。
 
+> 2026-11-12：页面支持完整生成、只生成剧本、已有剧本生成点位、已有剧本/点位生成镜头。`generation_stages.py` 分发 durable 与旧流式 API，`asset_stage_pipeline.py` 编排独立下游任务；复用点位须通过原包哈希和剧本一致性检查。操作与输入/输出见 [独立阶段](docs/independent_stages.md)。
+
+> 2026-11-12 稳定性：角色按钮已接入后台任务，按两人分批、失败批有限重试、完整校验后发布。输入标签不再误认成固定对白，完整角色表在 Story IR 冻结前约束说话人与移动人物；保留已冻结移动叙事作为画面描述，Story IR 和审查后草稿写入任务 checkpoint 事件。见 [生成稳定性与排错](docs/generation_reliability.md)。
+
 > 2026-11-02：线上已切换新版走位流程，接口、交付和限制以 [新版接入说明](docs/position_agent_v2.md) 为准；本文末尾有新版架构补充。
 
 > 2026-09 最终格式更新：共享合同在 `backend/src/script_contract.py`，完整字段与冲突决策见 `docs/script_contract.md`。技术验证、补全后、摄影后和最终导出均检查；最终剧本、镜头、演员和多幕位置交叉校验通过，才从 `outputs/.pending/<run>` 发布。Word 导出及编辑器下载也复用合同。camera_script 的幕键为 shot_index；多幕位置文件使用 scenes 数组。下述历史多场景规划不改变此发布门禁。
@@ -118,8 +122,8 @@ ScriptsGenerateAgent/
 
 1. 页面加载：拉取场景/角色/动作/拍摄手法列表（`init` → `loadScenes` 等）。
 2. 用户建立**场景池**并指定逐幕场景 → **设角色数** → 选风格/语言/模式 → 填**创作灵感或原始剧本** → 设**幕数**。
-3. （可选，推荐）点 **GENERATE CAST**：调 `POST /api/generate_characters` 先生成角色档案，供预览/替换。
-4. 点 **ACTION!**：调 `POST /api/generate`（NDJSON 流），`handleStreamData` 实时渲染日志与最终结果。
+3. （可选，推荐）点 **GENERATE CAST**：调 `POST/GET /api/generation_jobs`，阶段为 `characters`，先生成角色档案，供预览/替换。
+4. 点 **ACTION!**：使用同一后台入口，`handleStreamData` 渲染轮询取回的日志与最终结果。刷新后按原 job_id 恢复。
 
 提交给 `/api/generate` 的关键字段：`custom_characters`、`scene_pool`、`act_scenes`、兼容字段 `scene_id`、`creative_idea`、`required_character_count`、`act_count`、`script_style_id`、`script_tone_id`、`dialogue_language`、`shot_style_reference`、`direct_mode`。
 
@@ -230,7 +234,8 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 | GET | `/api/characters` `/api/characters/<style_tag>` | 角色列表 |
 | POST | `/api/characters` | 新增角色 |
 | GET | `/api/actions` `/api/shot_types` `/api/styles` | 动作/拍摄手法/画风列表 |
-| POST | `/api/generate_characters` | AI 生成角色档案（参考整个场景池） |
+| POST / GET | `/api/generation_jobs[/{job_id}]` | 页面后台任务；角色阶段为 characters |
+| POST | `/api/generate_characters` | 兼容同步角色接口；页面不再使用 |
 | POST | `/api/generate` | **生成剧本（NDJSON 流式）** |
 | POST | `/api/generate_director_word` | 导演 Word 模式（NDJSON 流式） |
 | GET | `/api/script_content/<filename>` | 读剧本内容 |
@@ -297,7 +302,7 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 
 新版仍先创作/结构化并校验剧本，再生成画面描述，将每幕转换成独立叙事输入，交给外部 `agent_runner`。新版输出不可变的四文件：剧本、Blocking 状态、空间坐标与身体朝向、注视计划。摄影读取已批准的站位状态规划镜头，`target_position` 是本幕的 `placement_id`，不再是旧 Position 槽。旧 Position 数据只存在于上游编辑稿，不进入新版正式剧本。所有字段引用、原始对白、文件哈希和发布门槛必须通过校验后才能下载。
 
-服务使用数据盘中的完整 MinNan ScenePackage；其他场景在获得对应完整导出前不可选择。原始锚点资源保留。所有模型阶段使用上传配置里的 GLM 凭证，服务读取私密文件，不在仓库保存密钥。
+服务从数据盘的 `inputs/scenes` 读取 `MinNan` 和 `LotusTown` 的 ScenePackage。其他场景在配置绑定完整导出后可选择。原始锚点资源保留。所有模型阶段使用上传配置里的 GLM 凭证，服务读取私密文件，不在仓库保存密钥。
 
 前端提交后台任务并轮询持久化事件，断线后用相同任务编号恢复。生成子进程独立于 Web 工作进程；状态不明的模型请求不自动重放。页面展示走位预览、检查报告、完整四文件交付包，已批准剧本为只读；改动剧情需重新规划。
 

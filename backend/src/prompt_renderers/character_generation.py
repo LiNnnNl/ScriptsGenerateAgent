@@ -13,8 +13,9 @@ def build_character_generation_prompt(
     creative_idea: str,
     char_instructions: str,
     model_instruction: str,
+    object_output: bool = False,
 ) -> str:
-    format_example = json.dumps([
+    example = [
         {
             "name": "天命人",
             "gender": "男",
@@ -30,7 +31,8 @@ def build_character_generation_prompt(
             ],
             "gameobject_name": "WuKong_Model_01",
         }
-    ], ensure_ascii=False, indent=2)
+    ]
+    format_example = json.dumps({'characters': example} if object_output else example, ensure_ascii=False, indent=2)
     return render_prompt(
         character_generation_user_prompt,
         character_count=character_count,
@@ -39,4 +41,6 @@ def build_character_generation_prompt(
         char_instructions=char_instructions,
         model_instruction=model_instruction,
         format_example=format_example,
+        output_instructions='请输出一个完整 JSON 对象，唯一的顶层字段 characters 是角色数组。' if object_output else '请严格按照以下 JSON 数组格式输出。',
+        output_reminder='只输出 {"characters": [...]}，characters 恰好包含本批所需的角色，不加前缀后缀' if object_output else '直接输出 JSON 数组，不加任何前缀后缀',
     )

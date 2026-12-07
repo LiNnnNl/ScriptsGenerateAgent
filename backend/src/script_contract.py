@@ -511,6 +511,32 @@ def validate_script(script, resource_loader=None, *, final=True, act_count=None,
     return {"valid": not errors, "errors": errors, "warnings": warnings}
 
 
+def validate_actors_profile(script, actors, loader):
+    """Actor mapping gate shared by script-only and complete deliveries."""
+    errors = []
+    def check(ok, path, message):
+        if not ok:
+            errors.append(issue(path, 'BUNDLE_REFERENCE', message))
+    expected = {name for act in script for name in act['scene information']['who']}
+    if not isinstance(actors, list) or any(not isinstance(a, dict) for a in actors):
+        check(False, 'actors_profile', '必须为对象数组')
+        return errors
+    check(len(actors) == len(expected) and {a.get('name') for a in actors} == expected, 'actors_profile', '演员档案必须恰好覆盖剧本角色')
+    required = {'name', 'age', 'gender', 'gameobject_name', 'appearance', 'acting_style', 'traits', 'background'}
+    models = {c.gameobject_name for c in loader.characters if c.gameobject_name}
+    for i, actor in enumerate(actors):
+        check(required <= actor.keys(), f'actors_profile[{i}]', '演员字段不完整')
+        check(actor.get('gameobject_name') in models, f'actors_profile[{i}].gameobject_name', '模型映射必须来自角色资源库')
+        check(actor.get('age') is None or type(actor.get('age')) is int and actor['age'] >= 0, f'actors_profile[{i}].age', '年龄必须为非负整数或 null')
+        for field in ('name', 'gender', 'gameobject_name', 'acting_style', 'background'):
+            check(isinstance(actor.get(field), str), f'actors_profile[{i}].{field}', '必须为字符串')
+        appearance = actor.get('appearance')
+        check(isinstance(appearance, dict) and all(isinstance(appearance.get(k), str) for k in ('height', 'body_type', 'hair', 'face')),
+              f'actors_profile[{i}].appearance', 'appearance 必须有四个字符串字段')
+        check(isinstance(actor.get('traits'), list) and all(isinstance(t, str) for t in actor['traits']), f'actors_profile[{i}].traits', 'traits 必须为字符串数组')
+    return errors
+
+
 def validate_bundle(script, camera, actors, loader, plans=None, details=None, native_scenes=None):
     """Cross-file checks against the exact final script, not an earlier draft."""
     from .schema import validate_camera_script
@@ -550,23 +576,7 @@ def validate_bundle(script, camera, actors, loader, plans=None, details=None, na
                 cam_def = loader.camera_list.get(ce['shot_type'], {})
                 check(ce['motion_preset'] == cam_def.get('DefaultMotionPreset'), path, '运镜预设必须为当前景别已注册的默认预设')
             check(ce['shot_description'] == event['shot_description'], path, '镜头描述与主剧本不一致')
-    expected = {name for act in script for name in act['scene information']['who']}
-    if not isinstance(actors, list) or any(not isinstance(a, dict) for a in actors):
-        check(False, 'actors_profile', '必须为对象数组')
-    else:
-        check(len(actors) == len(expected) and {a.get('name') for a in actors} == expected, 'actors_profile', '演员档案必须恰好覆盖剧本角色')
-        required = {'name', 'age', 'gender', 'gameobject_name', 'appearance', 'acting_style', 'traits', 'background'}
-        models = {c.gameobject_name for c in loader.characters if c.gameobject_name}
-        for i, actor in enumerate(actors):
-            check(required <= actor.keys(), f'actors_profile[{i}]', '演员字段不完整')
-            check(actor.get('gameobject_name') in models, f'actors_profile[{i}].gameobject_name', '模型映射必须来自角色资源库')
-            check(actor.get('age') is None or type(actor.get('age')) is int and actor['age'] >= 0, f'actors_profile[{i}].age', '年龄必须为非负整数或 null')
-            for field in ('name', 'gender', 'gameobject_name', 'acting_style', 'background'):
-                check(isinstance(actor.get(field), str), f'actors_profile[{i}].{field}', '必须为字符串')
-            appearance = actor.get('appearance')
-            check(isinstance(appearance, dict) and all(isinstance(appearance.get(k), str) for k in ('height', 'body_type', 'hair', 'face')),
-                  f'actors_profile[{i}].appearance', 'appearance 必须有四个字符串字段')
-            check(isinstance(actor.get('traits'), list) and all(isinstance(t, str) for t in actor['traits']), f'actors_profile[{i}].traits', 'traits 必须为字符串数组')
+    errors.extend(validate_actors_profile(script, actors, loader))
     for label, document in (() if native_scenes is not None else (('position_plan', plans), ('position_detail', details))):
         if document is None:
             continue

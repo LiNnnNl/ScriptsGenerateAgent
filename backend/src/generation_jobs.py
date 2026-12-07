@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -67,11 +68,11 @@ def status(job_id, cursor=0):
 
 
 def submit(job_id, params):
-    from .position_integration import check_request
+    from .generation_stages import validate_request
     from . import registry
     if not isinstance(params, dict):
         raise ValueError('生成参数必须为对象。')
-    check_request(params)
+    validate_request(params)
     folder = directory(job_id)
     JOBS.mkdir(parents=True, exist_ok=True)
     with (JOBS/'admission.lock').open('a') as lock:
@@ -83,7 +84,7 @@ def submit(job_id, params):
         for state_path in JOBS.glob('*/state.json'):
             current = status(state_path.parent.name)
             if current['state'] == 'running':
-                raise RuntimeError('已有剧本正在生成，请等待当前任务完成。')
+                raise RuntimeError('已有生成任务正在运行，请等待当前任务完成。')
         folder.mkdir(mode=0o700)
         save(folder/'request.json', params)
         sid = str(time.time_ns())
@@ -104,6 +105,10 @@ def submit(job_id, params):
 
 
 def worker(folder):
+    logging.basicConfig(level=logging.WARNING, format='%(asctime)s [%(levelname)s] %(name)s: %(message)s')
+    # Keep application diagnostics without AutoGen's full message/prompt dumps.
+    for name in (__name__, 'src.character_generation', 'src.autogen_pipeline'):
+        logging.getLogger(name).setLevel(logging.INFO)
     from dotenv import load_dotenv
     load_dotenv(BACKEND/'.env')
     from .position_integration import configure_models
@@ -111,7 +116,7 @@ def worker(folder):
     import certifi
     os.environ['SSL_CERT_FILE'] = certifi.where()
     from .autogen_bridge import AutoGenStreamBridge
-    from .autogen_pipeline import run_autogen_pipeline
+    from .generation_stages import run_generation_pipeline
     from .resource_loader import ResourceLoader
     from . import registry
     folder = Path(folder)
@@ -124,10 +129,11 @@ def worker(folder):
         raise RuntimeError('Worker was not admitted')
     params = read(folder/'request.json')
     params['_history_session_id'] = state['session_id']
+    logging.getLogger(__name__).info('durable_job started job=%s stage=%s', folder.name, params.get('generation_stage', 'full'))
     bridge = AutoGenStreamBridge(on_error=lambda error: registry.update_session_status(state['session_id'], 'failed', error))
     success, error = None, None
     try:
-        bridge.run_in_thread(run_autogen_pipeline(bridge, ResourceLoader(), params))
+        bridge.run_in_thread(run_generation_pipeline(bridge, ResourceLoader(), params, job_directory=folder))
         with (folder/'events.jsonl').open('a', encoding='utf-8') as stream:
             for line in bridge.flask_generator():
                 event = json.loads(line)

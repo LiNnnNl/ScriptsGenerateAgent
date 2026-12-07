@@ -77,6 +77,7 @@ const UI = {
     // 显示成功结果
     showSuccess(filename, actorsProfileFilename, positionFilename, warnings = [], positionPlanFilename = null, positionDetailFilename = null, cameraScriptFilename = null, estimatedDuration = null, title = null) {
         const resultPanel = document.getElementById('resultPanel');
+        resultPanel.querySelector('.result-title').textContent = '生成完成！';
         const messageEl = document.getElementById('resultMessage');
         const durationEl = document.getElementById('resultDuration');
 
@@ -102,6 +103,7 @@ const UI = {
         APP_STATE.currentPositionPlanFilename = positionPlanFilename || null;
         APP_STATE.currentPositionDetailFilename = positionDetailFilename || null;
         APP_STATE.currentCameraScriptFilename = cameraScriptFilename || null;
+        document.getElementById('downloadScriptJsonBtn').style.display = filename ? '' : 'none';
 
         const actorsBtn = document.getElementById('downloadActorsBtn');
         if (actorsBtn) {
@@ -113,13 +115,13 @@ const UI = {
 
         const planBtn = document.getElementById('downloadPositionPlanBtn');
         if (planBtn) {
-            planBtn.style.display = '';
+            planBtn.style.display = positionPlanFilename ? '' : 'none';
             planBtn.disabled = !positionPlanFilename;
         }
 
         const detailBtn = document.getElementById('downloadPositionDetailBtn');
         if (detailBtn) {
-            detailBtn.style.display = '';
+            detailBtn.style.display = positionDetailFilename ? '' : 'none';
             detailBtn.disabled = !positionDetailFilename;
         }
 
@@ -169,18 +171,109 @@ const UI = {
         }
     },
 
-    // 显示错误
-    showError(message, details = null) {
-        const errorPanel = document.getElementById('errorPanel');
-        const messageEl = document.getElementById('errorMessage');
-        
-        let fullMessage = message;
-        if (details) {
-            fullMessage += '\n\n' + JSON.stringify(details, null, 2);
+    formatValidationErrors(errors) {
+        if (!Array.isArray(errors)) return '';
+        const fieldLabels = {
+            where: '场景', who: '人物列表', speaker: '说话人', content: '对白', action: '动作',
+            duration: '时长', shot_description: '镜头描述', target_position: '镜头目标点位'
+        };
+        const lines = errors.flatMap(issue => {
+            if (typeof issue === 'string') {
+                return [issue.replace(/^A(\d+)E(\d+)\s*/, (_, act, event) => `第 ${Number(act)} 幕第 ${Number(event)} 个事件：`)
+                    .replace(/\bscene_obj\b/g, '场景').replace(/\bmove\b/g, '移动')];
+            }
+            const location = typeof issue?.path === 'string' ? issue.path.match(/^\$\[(\d+)\](?:\.scene\[(\d+)\])?/) : null;
+            const act = location?.[1] ?? issue?.scene_index;
+            const event = location?.[2] ?? issue?.event_index;
+            const prefix = act != null ? `第 ${Number(act) + 1} 幕${event != null ? `第 ${Number(event) + 1} 个事件` : ''}：` : '';
+            const field = typeof issue?.path === 'string' ? fieldLabels[issue.path.split('.').pop()] : '';
+            const messages = Array.isArray(issue?.errors) ? issue.errors : [issue?.message];
+            return messages.filter(message => typeof message === 'string' && message.trim()).map(message => {
+                const readable = message.replace(/\bshot_description\b/g, '镜头描述').replace(/\btarget_position\b/g, '镜头目标点位');
+                return prefix + (field && !readable.includes(field) ? `${field}：` : '') + readable;
+            });
+        });
+        return [...new Set(lines.filter(Boolean))].join('\n');
+    },
+
+    formatGenerationError(message, details = null) {
+        const text = String(message || '生成未完成，请查看任务记录。').trim()
+            .replace(/^(?:(?:Pipeline\s*内部错误|生成失败|摄影规划未通过，未发布最终文件|摄影规划失败)\s*[:：]\s*)+/i, '')
+            .split(/\n\s+at |\nTraceback \(most recent call last\)/, 1)[0];
+
+        if (/provider_account_exhausted|余额不足|账户欠费|overdue balance|\b1113\b/i.test(text)) {
+            return '模型服务余额不足或没有可用资源包，请联系管理员补充额度。';
         }
-        
-        messageEl.textContent = fullMessage;
-        errorPanel.style.display = 'block';
+        if (/暂时限流或额度不足/.test(text)) return text;
+        if (/provider_rate_limited|(?:HTTP|Error code:)\s*429\b/i.test(text)) return '模型服务请求过多，请稍后重试。';
+        if (/provider_auth_failed|Error code:\s*40[13]\b/i.test(text)) return '模型服务认证失败，请联系管理员检查模型配置。';
+        if (/InvalidEndpoint\.ClosedEndpoint|endpoint that is currently closed|provider_unavailable/i.test(text)) {
+            return '模型服务暂时不可用，请稍后重试。';
+        }
+        if (/该模型始终思考，不支持关闭思考/.test(text)) return '当前模型不支持关闭思考，请联系管理员检查模型配置。';
+        if (/^HTTP\s*40[13]\b/i.test(text)) return '登录已失效或没有访问权限，请重新登录后再试。';
+        if (/\bHTTP\s*50[0234]\b/i.test(text)) return '服务暂时不可用，请稍后重试。';
+        if (/APITimeoutError|TimeoutError|request timed out/i.test(text)) return '请求超时，请稍后重试。';
+        if (/Failed to fetch|NetworkError|APIConnectionError|Connection error|Load failed/i.test(text)) {
+            return '暂时无法连接服务，请检查网络连接。';
+        }
+        if (/模型返回了无效\s*JSON|Expecting property name|Unexpected end of JSON/i.test(text)) {
+            return '返回的内容不符合所需的 JSON 格式，请重试。';
+        }
+        if (/^Traceback|^(?:TypeError|ReferenceError|SyntaxError):\s*[\u0000-\u007f]+$/i.test(text)) {
+            return '生成过程异常，请稍后重试。';
+        }
+
+        const position = text.match(/^新版站位尚未通过交付检查[（(][\w-]+[）)][：:]\s*([\s\S]*)/);
+        if (position) {
+            const issues = position[1].replace(/。+\s*任务[^\n]*?可继续诊断。?$/, '');
+            const [reported, recap = ''] = issues.split(/(?:[;；。]\s*)?Live geometry, paths, transitions and attention require Unity validation/i, 2);
+            const causes = reported.replace(/\b[\w_]+(?: [\w_]+)* gate is (?:pending|failed)[;；:：\s]*/gi, '')
+                .split(/[;；]/).map(issue => issue.trim()).filter(Boolean);
+            const resources = causes.filter(issue => /资源|道具|动画|候选点|支撑点/.test(issue) &&
+                /缺少|缺失|未落实|未确认|未找到|未见|未在.+找到|无匹配|无\s*(?:[a-z]+\s*)?候选点|候选点(?:为|数为)\s*0|需.+适配/i.test(issue))
+                .map(issue => issue.replace(/[（(]search\b[^）)]*[）)](?:，[^，。]*依赖道具适配)?/gi, '')
+                    .replace(/跪姿\+抱腿(?:动作)?动画/g, '跪姿和抱腿动画').replace(/kneel\s*候选点/gi, '跪姿候选点'));
+            if (resources.length) return [...new Set(resources.map(issue => issue.replace(/。$/, '') + '。'))].join('\n');
+            if (/Process interrupted/i.test(text)) return '点位规划进程已中断，任务记录已保留。';
+            if (causes.length) return causes.join('\n');
+            if (/Evidence decisions must cover each semantic claim/i.test(text)) return '点位规划未能逐条核对剧本中的动作和走位依据。';
+            if (/Repeated observations without new information|LLM output failed validation after bounded repairs/i.test(text)) {
+                const checks = {canonical: '走位方案结构', semantic: '剧本与走位的一致性', event_parser: '动作和走位解析', opening_facing: '开场人物朝向'};
+                const failed = [...reported.matchAll(/(\w+) gate is failed/gi)].map(match => checks[match[1].toLowerCase()]).filter(Boolean);
+                return failed.length ? `点位规划多次尝试后仍有检查未通过（${failed.join('、')}）。` : '点位规划多次尝试后仍未通过检查。';
+            }
+            const reason = recap.replace(/^[;；。]\s*/, '').trim();
+            return reason ? `点位规划未通过检查。\n${reason}` : '点位规划未通过检查，任务记录已保留。';
+        }
+
+        const validation = text.match(/^(.+?校验失败|镜头与点位引用不一致)[：:]\s*(\[[\s\S]*\])$/);
+        if (validation) {
+            try {
+                const formatted = this.formatValidationErrors(JSON.parse(validation[2]));
+                if (formatted) return `${validation[1]}。\n${formatted}`;
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+            }
+        }
+        const reason = this.formatValidationErrors(details);
+        const summary = text.replace(/^\[?StoryIRAgent\]?\s*/, '剧本结构化阶段 ')
+            .replace(/^\[?DirectorAgent\]?\s*/, '剧本生成阶段 ')
+            .replace(/未被安排移动，但新版坐标发生变化，拒绝发布/g, '应保持原位，点位方案却改变了坐标')
+            .replace(/指定移动没有落实到坐标，拒绝发布/g, '指定移动未在点位方案中实现');
+        return reason ? `${summary}\n${reason}` : summary;
+    },
+
+    showGenerationError(message, details = null) {
+        const summary = this.formatGenerationError(message, details);
+        this.addLog('error', '❌ ' + summary);
+        this.showError(summary);
+    },
+
+    // 显示错误
+    showError(message) {
+        document.getElementById('errorMessage').textContent = message;
+        document.getElementById('errorPanel').style.display = 'block';
     },
 
     // 隐藏结果面板
@@ -1620,12 +1713,15 @@ const UI = {
             const scene = s.scene_id || '';
             const acts = s.act_count || '?';
             const files = s.files || {};
+            const scope = files.characters || s.form_data?.generation_stage === 'characters'
+                ? `${s.form_data?.character_count || '?'} 位角色` : `${acts} 幕`;
             const scriptFile = files.script || '';
             const wordFile = s.word_export || '';
             const status = ['running', 'failed'].includes(s.status) ? s.status : 'success';
             const statusLabel = {success: '成功', running: '生成中', failed: '失败'}[status];
-            const errorText = status === 'failed' && s.error
-                ? `<div class="history-session-error" title="${this._attr(s.error)}">${this._esc(s.error)}</div>`
+            const message = status === 'failed' && s.error ? this.formatGenerationError(s.error) : '';
+            const errorText = message
+                ? `<div class="history-session-error" title="${this._attr(message)}">${this._esc(message)}</div>`
                 : '';
 
             const loadBtn = scriptFile
@@ -1642,12 +1738,12 @@ const UI = {
     <span class="history-session-label" contenteditable="true"
           data-sid="${s.session_id}"
           onblur="saveHistoryLabel(this)">${this._esc(label)}</span>
-    <span class="history-session-meta">${acts} 幕 · ${scene}</span>
+    <span class="history-session-meta">${scope} · ${scene}</span>
     <span class="history-status-badge">${statusLabel}</span>
   </div>
   <div class="history-session-time">${dt}</div>
   ${errorText}
-  <div class="history-session-actions">${refillBtn}${loadBtn}${wordBtn}${files.position_bundle ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.position_bundle)}')">走位交付包</button>` : ''}</div>
+  <div class="history-session-actions">${refillBtn}${loadBtn}${wordBtn}${files.characters ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.characters)}')">下载角色档案</button>` : ''}${scriptFile ? `<button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','positions')">生成点位</button><button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','camera')">生成镜头</button>` : ''}${files.position_bundle ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.position_bundle)}')">走位交付包</button>` : ''}</div>
 </div>`;
         }).join('');
     }

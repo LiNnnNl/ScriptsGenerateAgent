@@ -67,6 +67,8 @@ const APP_STATE = {
     enableCharacterModule: false,
     scriptStyleId: '',
     scriptToneId: '',
+    generationStage: 'full',
+    generationBusy: false,
     scenes: [],
     characters: [],         // 角色库完整数据
     currentFilename: null,

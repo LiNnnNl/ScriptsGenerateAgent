@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>ScriptAgent - 电影级AI剧本生成系统</title>
-    <link rel="stylesheet" href="css/style.css?v=20260910b">
+    <link rel="stylesheet" href="css/style.css?v=20261202-errors">
 </head>
 <body>
     <!-- 电影胶片装饰 -->
@@ -45,6 +45,23 @@
             <div class="card-corner corner-tr"></div>
             <div class="card-corner corner-bl"></div>
             <div class="card-corner corner-br"></div>
+
+            <section class="stage-selector" aria-labelledby="generationStageLabel">
+                <label id="generationStageLabel" for="generationStage">这次需要生成什么？</label>
+                <select id="generationStage">
+                    <option value="full">完整生成：剧本 + 点位 + 镜头</option>
+                    <option value="script">只生成剧本 JSON</option>
+                    <option value="positions">已有剧本 → 点位 JSON</option>
+                    <option value="camera">已有剧本 / 点位 → 镜头 JSON</option>
+                </select>
+                <p id="generationStageHint">从创作灵感或已有剧本生成完整结果。</p>
+                <div id="cameraSourceSection" hidden>
+                    <label for="cameraSourceSession">复用已有点位（可选）</label>
+                    <select id="cameraSourceSession"><option value="">从输入剧本开始，先补齐所需点位</option></select>
+                    <p>选择已有记录后直接重算镜头。复用时保留原剧本和点位；改过剧情请重新生成点位。</p>
+                </div>
+                <button type="button" class="dropzone-select-btn" id="useCurrentScriptBtn">使用当前打开的剧本</button>
+            </section>
 
             <!-- 步骤1: 选择场景 -->
             <section class="step" id="step1" data-step="1">
@@ -269,6 +286,9 @@
                     <button class="download-btn download-btn-secondary version-save-btn" id="saveVersionLabelBtn">保存名称</button>
                 </div>
                 <div class="download-btn-group">
+                    <button class="download-btn download-btn-primary" id="downloadScriptJsonBtn" style="display:none;">
+                        <span>📄</span><span>下载剧本 JSON</span>
+                    </button>
                     <button class="download-btn download-btn-secondary" id="downloadWordBtn" style="display:none;">
                         <span>📄</span>
                         <span>下载 Word 剧本</span>
@@ -289,6 +309,10 @@
                         <span>📦</span>
                         <span>打包下载全部</span>
                     </button>
+                </div>
+                <div class="stage-next-actions">
+                    <button type="button" class="download-btn download-btn-secondary" id="nextPositionsBtn">用此剧本生成点位</button>
+                    <button type="button" class="download-btn download-btn-secondary" id="nextCameraBtn">用此结果生成镜头</button>
                 </div>
             </div>
 
@@ -330,10 +354,10 @@
         </footer>
     </div>
 
-    <script src="js/config.js?v=20260910"></script>
-    <script src="js/api.js"></script>
-    <script src="js/ui.js?v=20260910b"></script>
+    <script src="js/config.js?v=20261112-stages"></script>
+    <script src="js/api.js?v=20261202-errors"></script>
+    <script src="js/ui.js?v=20261202-errors"></script>
     <script src="js/local-projects.js"></script>
-    <script src="js/main.js?v=20260910b"></script>
+    <script src="js/main.js?v=20261202-errors"></script>
 </body>
 </html>

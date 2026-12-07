@@ -23,13 +23,18 @@ const API = {
     },
 
     // 生成角色档案
-    async generateCharacters(data) {
-        const response = await fetch(`${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.GENERATE_CHARACTERS}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(data)
+    async generateCharacters(data, onStream = () => {}) {
+        let result;
+        await this.generateScript({...data, generation_stage:'characters'}, event => {
+            if (event.type === 'success') result = {success:true,data:event.data,filename:event.filename,model:event.model};
+            if (event.type === 'error') result = {success:false,error:event.message};
+            onStream(event);
         });
-        return await response.json();
+        if (!result) {
+            result = {success: false, error: '角色任务尚未返回完整结果，请刷新页面恢复查询。'};
+            onStream({type: 'error', message: result.error});
+        }
+        return result;
     },
 
     // 稳定任务编号提交，断线只重连查询，不重复生成。

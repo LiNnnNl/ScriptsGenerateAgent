@@ -3,7 +3,7 @@ character_generation_user_prompt = """请为以下场景创作 {character_count}
 场景：{scene_desc}
 {creative_idea_block}{char_instructions}{model_instruction}
 
-请严格按照以下 JSON 数组格式输出。每位角色必须包含下列全部字段，不知道的字段留空字符串 ""，important_relationships 不知道的留空数组 []。直接输出 JSON 数组，不要有 ```json 包裹或任何说明文字：
+{output_instructions}每位角色必须包含下列全部字段，不知道的字段留空字符串 ""，important_relationships 不知道的留空数组 []。不要有代码块包裹或任何说明文字：
 
 {format_example}
 
@@ -13,9 +13,10 @@ character_generation_user_prompt = """请为以下场景创作 {character_count}
 - gameobject_name 必须从「可用角色模型列表」中选取；列表非空时不得留空，不得抄示例模型名
 - important_relationships 中每条必须包含 object 和 relationship 两个字段
 - 不知道的字段填空字符串，不要省略字段
-- background 要有故事性，至少 30 字
+- background 要有故事性，控制在 30–120 字；其余文字字段简洁，每项不超过 60 字
+- important_relationships 最多 3 条，避免逐一展开所有人物生平
 - personality_traits 使用逗号分隔的词语
-- 直接输出 JSON 数组，不加任何前缀后缀
+- {output_reminder}
 
 资源来源：backend/resources/characters_resource.json，由程序注入可用模型列表。列表非空时必须选择真实 gameobject_name，不能因无合适项留空；空库才允许留空并交由程序警告。此处输出角色生成中间档案，不是 actors_profile 最终结构，最终映射由程序完成。
 """

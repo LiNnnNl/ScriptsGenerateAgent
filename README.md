@@ -255,7 +255,7 @@ copy backend\.env.example backend\.env
 ## 使用流程
 
 1. **建立场景池** — 选择一个或多个有摄影锚点的场景，再为每一幕指定场景；单场景仍兼容旧的 `scene_id` 请求。
-2. **设置角色** — 指定角色数量（1-10），可填角色名/性格；GENERATE CAST 会参考整个场景池生成角色档案。
+2. **设置角色** — 指定角色数量（1-10），可填角色名/性格；GENERATE CAST 参考整个场景池，分批生成并校验角色档案。后台任务支持刷新恢复，当前失败批最多尝试 3 次，已完成批不重复生成。
 3. **选择模式与风格** — 正常模式输入创作灵感；直接模式粘贴已有 JSON/文本剧本并只做结构化；也可选剧本风格、剧情倾向、对白语言和镜头风格参考。
 4. **开始生成** — ACTION! 运行完整流水线；摄影完成后，动作与表情专项 Agent 按最终画面逐镜头选择资源。DIRECTOR WORD 只生成可读分镜 Word。长编号分镜会按稳定事件 ID 分批处理并实时回传。
 5. **下载与编辑** — 可下载单个产物或完整会话 ZIP；编辑后的剧本可调用同一合同进行校验。
@@ -315,7 +315,8 @@ ScriptsGenerateAgent/
 | GET | `/api/scenes` | 场景列表（含区域/锚点） |
 | GET | `/api/characters` | 角色库 |
 | POST | `/api/characters` | 向角色库添加角色 |
-| POST | `/api/generate_characters` | AI 生成角色表 |
+| POST / GET | `/api/generation_jobs[/{job_id}]` | 页面后台生成；角色阶段 characters，刷新恢复 |
+| POST | `/api/generate_characters` | 兼容同步角色接口 |
 | POST | `/api/generate` | 生成剧本（NDJSON 流式响应） |
 | POST | `/api/generate_director_word` | 导演 Word 模式（NDJSON 流式响应） |
 | GET | `/api/script_content/<filename>` | 读取已生成剧本内容 |
@@ -393,3 +394,7 @@ git diff --stat
 | 端口被占用 | 修改 `backend/app.py` 末尾 `port=5001` |
 | Word 导出失败 | 确认 `python-docx` 已安装到 `.venv` |
 | 摄影指导未生效 | 联系开发者（已默认启用） |
+
+## 独立生成阶段
+
+页面顶部可选择“完整生成”“只生成剧本 JSON”“已有剧本 → 点位 JSON”或“已有剧本 / 点位 → 镜头 JSON”。支持粘贴、导入文本/JSON、使用当前打开的剧本，以及从生成记录继续下一阶段。镜头任务可复用已有点位，避免重新规划；只有剧本时自动补齐所需点位。详细输入、产物与限制见 [独立阶段使用说明](docs/independent_stages.md)。
