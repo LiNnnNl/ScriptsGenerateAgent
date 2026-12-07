@@ -31,16 +31,16 @@
 ## 验证
 
 - 159 项后端测试通过，含角色空返回、截断、人数/姓名/资源映射、当前批重试、检查点、防重复任务、兼容接口和创意字段误识别、冻结前人物检查、移动叙事保留与最终合同。
-- 真实 GLM 角色任务 `cast-recovery-check-20261112-1931`：4 人、两批、无批次重试，约 16 秒，下载与返回数据一致。
-- 原始失败任务的完全相同请求重新验收：`script-recovery-20261112-1948` 成功，约 160 秒，片名《长明灯》，3 幕、24 个事件、2 位演员，所有移动事件保留真实叙事描述。输出 `script_1794484427996475391.json`、`actors_profile_1794484427996475391.json` 和校验报告；会话 `1794484269316456750` 登记为 success。旧失败记录未改写。
+- 真实 GLM 角色任务生成 4 人，分两批完成，约 16 秒。下载文件与返回数据一致。
+- 使用相同输入重新验收剧本任务，约 160 秒完成 3 幕、24 个事件和 2 位演员。移动事件保留了叙事描述，剧本、演员档案和校验报告可下载。
 - 浏览器验证：故意丢失已接受任务的响应，再刷新恢复，同一 job_id 取回原结果；表单、4 位角色预览、下载和按钮状态正常，无新增付费任务。四种独立阶段页面回归使用既有审核结果模拟返回，不额外调用模型。
 - 真实剧本浏览器验收：恢复既有正文任务，显示 3 幕内容，剧本与演员档案下载 200，未请求的点位/镜头下载按钮隐藏，无 JavaScript 错误；浏览器没有创建新的付费任务。
 
 ```bash
 venv/bin/python -B -m unittest discover -s tests -q
-node tests/test_character_generation_browser.mjs cast-recovery-check-20261112-1931
-node tests/test_script_generation_result_browser.mjs script-recovery-20261112-1948
+node tests/test_character_generation_browser.mjs "$CAST_JOB_ID"
+node tests/test_script_generation_result_browser.mjs "$SCRIPT_JOB_ID"
 ```
 
-浏览器测试依赖本机已有 Chromium/Playwright 与已完成的真实角色任务、历史点位记录。
+浏览器测试依赖本机的 Chromium/Playwright。请将 `CAST_JOB_ID` 和 `SCRIPT_JOB_ID` 分别设为测试环境中已完成的角色和剧本任务编号。
 可设置 `SCRIPT_BROWSER_RUNTIME_ROOT` 指向包含 `.tools/avatar-preview` 的运行工具目录；仅对回环测试服务器运行。
