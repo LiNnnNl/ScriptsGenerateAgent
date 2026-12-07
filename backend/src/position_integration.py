@@ -479,6 +479,38 @@ def camera_view(native, scene_info):
     return view, {'where': scene_info['where'], 'groups': [], 'singles': singles}
 
 
+def plan_camera_scene(native, camera_lib, client, stages, progress_callback=None, editorial=None):
+    """Plan cameras against frozen native placements without replanning them."""
+    from .cinematography import _normalise_shot_blend, _normalise_shot_contract
+    from .cinematography.camera_planning_stage import CameraPlanningStage
+    scene_id = native['documents']['script.json'][0]['scene information']['where']
+    info = exported_scene_info(scene_id)
+    view, context = camera_view(native, info)
+    for index, event in enumerate(view['scene']):
+        if editorial is not None:
+            previous = editorial['scene'][index]
+            for key in ('shot', 'target', 'target_anchor', 'camera', 'shot_type', 'shot_blend', 'Follow'):
+                if key in previous:
+                    event[key] = previous[key]
+        if not event.get('speaker'):
+            event.setdefault('shot', 'scene')
+    stage = CameraPlanningStage(script_json=view, scene_info_json=info, camera_lib_json=camera_lib,
+        position_plan_json=context, position_detail_json=None, llm_client=client,
+        output_dir=stages, stage_output_dir=stages, progress_callback=progress_callback,
+        authoritative_snapshots=True)
+    planned = stage.run()['script_with_camera_plan']
+    if isinstance(planned, list):
+        planned = planned[0]
+    frozen = native['documents']['script.json'][0]['scene']
+    if not isinstance(planned, dict) or len(planned.get('scene', [])) != len(frozen):
+        raise ValueError('镜头规划改变了源剧本事件数量。')
+    for target, original in zip(planned['scene'], frozen):
+        target['shot_description'] = original['shot_description']
+    _normalise_shot_blend(planned)
+    _normalise_shot_contract(planned)
+    return planned
+
+
 def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_scene_map=None, progress_callback=None, source_context=None):
     from .cinematography import _build_camera_script, _normalise_shot_blend, _normalise_shot_contract
     from .cinematography.client import LLMJsonClient
@@ -509,26 +541,7 @@ def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_s
         native = run_position(source, scene_id, job_id, progress_callback)
         native['editorial'] = copy.deepcopy(draft)
         validate_motion_continuity(native, draft)
-        info = exported_scene_info(scene_id)
-        view, context = camera_view(native, info)
-        for event, previous in zip(view['scene'], draft['scene']):
-            for key in ('shot', 'target', 'target_anchor', 'camera', 'shot_type', 'shot_blend', 'Follow'):
-                if key in previous:
-                    event[key] = previous[key]
-            if not event.get('speaker'):
-                event.setdefault('shot', 'scene')
-        stage3 = CameraPlanningStage(script_json=view, scene_info_json=info, camera_lib_json=camera_lib,
-            position_plan_json=context, position_detail_json=None, llm_client=client,
-            output_dir=stages, stage_output_dir=stages, progress_callback=progress_callback,
-            authoritative_snapshots=True)
-        planned = stage3.run()['script_with_camera_plan']
-        if isinstance(planned, list):
-            planned = planned[0]
-        # Frozen release text cannot change after planning approval.
-        for target, frozen in zip(planned['scene'], native['documents']['script.json'][0]['scene']):
-            target['shot_description'] = frozen['shot_description']
-        _normalise_shot_blend(planned)
-        _normalise_shot_contract(planned)
+        planned = plan_camera_scene(native, camera_lib, client, stages, progress_callback, draft)
         enriched.append(draft)
         views.append(planned)
         native_scenes.append(native)
@@ -570,19 +583,19 @@ def validate_camera_targets(camera, native_scenes):
     return errors
 
 
-def publish_artifacts(output_dir, timestamp, native_scenes, camera):
+def publish_artifacts(output_dir, timestamp, native_scenes, camera=None):
     """Package byte-identical releases with per-act camera files and audit gates."""
     output_dir = Path(output_dir)
     names = {'attention_plan': f'attention_plan_{timestamp}.json', 'position_report': f'position_report_{timestamp}.json',
              'position_bundle': f'position_bundle_{timestamp}.zip'}
     attentions, reports = [], []
-    camera_errors = validate_camera_targets(camera, native_scenes)
+    camera_errors = validate_camera_targets(camera, native_scenes) if camera is not None else []
     if camera_errors:
         raise ValueError('镜头与新版交付引用校验失败：' + json.dumps(camera_errors, ensure_ascii=False))
     with zipfile.ZipFile(output_dir/names['position_bundle'], 'w', zipfile.ZIP_DEFLATED) as archive:
         for index, native in enumerate(native_scenes):
             root = Path(native['root'])
-            final, documents = verify_delivery(root, native['source'])
+            final, documents = verify_delivery(root, native.get('source'))
             prefix = f'act_{index + 1:03d}/'
             for name in FILES + ('latest.json',):
                 archive.write(root/'delivery'/name, prefix+'delivery/'+name)
@@ -592,18 +605,20 @@ def publish_artifacts(output_dir, timestamp, native_scenes, camera):
             for path in (root/'preview').glob('*'):
                 if path.is_file():
                     archive.write(path, prefix+'preview/'+path.name)
-            camera_scene = copy.deepcopy(camera['scenes'][index])
-            camera_scene['shot_index'] = 0
-            camera_bytes = json.dumps({'scenes': [camera_scene]}, ensure_ascii=False, indent=2).encode('utf-8')
-            archive.writestr(prefix+'delivery/camera_script.json', camera_bytes)
+            camera_bytes = None
+            if camera is not None:
+                camera_scene = copy.deepcopy(camera['scenes'][index])
+                camera_scene['shot_index'] = 0
+                camera_bytes = json.dumps({'scenes': [camera_scene]}, ensure_ascii=False, indent=2).encode('utf-8')
+                archive.writestr(prefix+'delivery/camera_script.json', camera_bytes)
             attentions.append(documents['attention_plan.json'])
             reports.append({'act_index': index, 'status': final['status'], 'capabilities': final['capabilities'],
                             'quality_gates': final['quality_gates'], 'open_issues': final['open_issues'],
                             'body_facing_quality': final.get('body_facing_quality'), 'input_binding': final['input_binding'],
                             'distance_validation': documents['spatial_solution.json'].get('distance_validation'),
                             'authoring_warnings': audit_authored_distances(native),
-                            'camera_sha256': hashlib.sha256(camera_bytes).hexdigest(),
-                            'camera_references_valid': True,
+                            'camera_sha256': hashlib.sha256(camera_bytes).hexdigest() if camera_bytes is not None else None,
+                            'camera_references_valid': True if camera is not None else None,
                             'movement_boundary_mapping': validate_motion_continuity(native, native['editorial']) if 'editorial' in native else [],
                             'movement_continuity_checked': 'editorial' in native})
         report = {'schema_version': 'script-position-report.1', 'scenes': reports,

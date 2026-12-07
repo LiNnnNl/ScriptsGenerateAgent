@@ -19,7 +19,7 @@
 4. 在该 home 下私有 `model.env` 配 `GLM_API_KEY`（600 权限）。新版默认 `glm-5.3-flash`，
    思考开启且 `reasoning_effort=low`；模型配置由 `position_integration.configure_models()` 注入。
    `.env.example` 旧豆包配置仅适用于明确关闭 native 的兼容模式。
-5. 设置 `POSITION_AGENT_FONT` 指向 Noto CJK 字体。仅 MinNan 已有完整新版场景包；缺少包不能继续正常新版生成。
+5. 设置 `POSITION_AGENT_FONT` 指向 Noto CJK 字体。当前配置使用 `inputs/scenes/MinNan` 和 `inputs/scenes/LotusTown` 的私有场景包。莲花古镇在网站使用 `LotusTown`，由 `20261201-lotustown-corridor` 修正“走廊”被作为移动证据的问题。
 
 ```bash
 # 仓库根目录，已配置好私有模型与站位路径后
@@ -35,9 +35,11 @@ Flask 同时提供 `/script/` 前端与 API，生产不需要另开 8080。
 
 ## 使用与结果
 
+- 2026-11-12 起支持 `generation_stage=full|script|positions|camera`；页面顶部切换，点位和镜头可直接导入剧本。镜头还可选择历史点位，不重新创作/规划。见 [独立阶段](independent_stages.md)。
 - 正常生成输入创意；直接生成粘贴已有剧本，保留原对白；先以 MinNan 单幕短剧本验收。
 - 页面使用 `POST/GET /api/generation_jobs`，稳定 job_id、防重复提交、独立工作进程。
   断线/刷新后查询原任务；网络错误不等于生成失败。不要对状态不明的模型请求重复计费提交。
+- 角色按钮也使用后台任务（内部阶段 `characters`），按 2 人分批、当前批最多尝试 3 次；仅完成全部校验才发布。输入标签与角色冻结的 2026-11-12 修复、日志位置及验收见 [生成稳定性](generation_reliability.md)。
 - 当前一次一个活动任务。状态在 `backend/outputs/.jobs`，产物也在 outputs；备份必须包含隐藏目录。
 - 原生四文件为 script、blocking_plan、spatial_solution、attention_plan；不能直接编辑正式交付破坏审批哈希。
   镜头引用 placement_id，身体朝向 body_facing_world。修改剧本应重新规划。

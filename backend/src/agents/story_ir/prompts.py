@@ -8,6 +8,7 @@ SYSTEM_PROMPT = """你负责生成精简剧本中间格式（Story IR），不�
 - kind 表示事件的主要执行形态，不表示字段互斥。镜头中只要有角色的实际空间位移（如走到、跑来、冲出、进入、离开、靠近），kind 必须是 move；即使同镜头还有对白也不得改成 dialogue。
 - move 事件可以同时有 speaker/content，表示边移动边说话。纯移动事件的 speaker/content 均为空字符串，移动画面保留在 intent。
 - kind=move 时必须额外输出非空 move_characters，逐一列出实际发生空间位移的角色；说话人不一定是移动角色。
+- 输入 character_names 是已选择人物。cast_locked=true 时，speaker 和 move_characters 只能使用该列表中的精确姓名，严禁新增“乡邻们”“群众”“两人”等集体角色名；多人移动须逐一列出真实姓名。大纲中的背景人群不能作为可执行人物或说话人，必要时改用环境画面表现。cast_locked=false 时保留已指定角色，其余按故事需要创建。
 - 不要把“跑题”“冲突”“走神”等没有空间位移的表达识别为 move。
 - 每个 intent 不超过 160 字，shot_intent 不超过 80 字，content 不超过 500 字。
 - 只输出 JSON 对象，不要 Markdown、分析或说明。

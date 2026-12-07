@@ -23,13 +23,9 @@ from src.position_integration import configure_models
 configure_models()
 from src.resource_loader import ACTION_POSTURE_CATEGORIES, ACTION_POSTURE_LABELS, ResourceLoader
 from src.autogen_bridge import AutoGenStreamBridge
-from src.autogen_agents import is_quota_error
 from src.autogen_pipeline import run_autogen_pipeline
+from src.generation_stages import run_generation_pipeline, validate_request as validate_generation_request
 from src.director_word_pipeline import run_director_word_pipeline
-from src.prompt_renderers.character_generation import (
-    build_character_generation_prompt,
-    character_generation_system_prompt,
-)
 from src import registry as _registry
 from src.word_exporter import export_script_to_word
 
@@ -75,24 +71,8 @@ def _prepare_history_request(data, label):
 
 
 def _create_chat_completion_with_quota_fallback(client, primary_model, fallback_model, **kwargs):
-    """Call the primary model and switch once when its inference quota is exhausted."""
-    models = [primary_model]
-    if fallback_model and fallback_model != primary_model:
-        models.append(fallback_model)
-
-    for index, model in enumerate(models):
-        try:
-            return client.chat.completions.create(model=model, **kwargs), model
-        except Exception as exc:
-            can_fallback = index == 0 and len(models) > 1 and is_quota_error(exc)
-            if not can_fallback:
-                raise
-            logger.warning(
-                "角色生成主模型额度耗尽，自动切换备用模型：%s -> %s；原因：%s",
-                primary_model,
-                fallback_model,
-                exc,
-            )
+    from src.character_generation import create_completion_with_fallback
+    return create_completion_with_fallback(client, primary_model, fallback_model, **kwargs)
 
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False  # 支持中文
@@ -369,195 +349,27 @@ def get_characters(style_tag):
 
 @app.route('/api/generate_characters', methods=['POST'])
 def generate_characters():
-    """使用 AI 生成角色档案 JSON（按指定格式）"""
-    import os
-    import httpx
-    from openai import OpenAI
-
-    data = request.json or {}
-    scene_id = data.get('scene_id', '')
-    character_count = int(data.get('character_count', 2))
-    creative_idea = (data.get('creative_idea') or '').strip()
-    partial_characters = data.get('partial_characters', [])
-
-    # 场景池（多场景）：角色跨幕复用，参考整池概述作为环境参考；缺省回退单 scene_id
-    scene_pool_ids = data.get('scene_pool') or []
-    if not isinstance(scene_pool_ids, list):
-        scene_pool_ids = []
-    scene_pool_ids = [str(s).strip() for s in scene_pool_ids if str(s).strip()]
-    if not scene_pool_ids and scene_id:
-        scene_pool_ids = [scene_id]
-
-    # 获取场景名称描述（单场景=单条；多场景=整池概述）
-    _scenes_by_id = {sc.id: sc for sc in resource_loader.get_all_scenes()}
-    _pool_descs = [
-        f"{_scenes_by_id[sid].name}：{_scenes_by_id[sid].description}"
-        for sid in scene_pool_ids if sid in _scenes_by_id
-    ]
-    if len(_pool_descs) > 1:
-        scene_desc = "（多场景，角色需跨场景通用）\n" + "\n".join(f"- {d}" for d in _pool_descs)
-    elif _pool_descs:
-        scene_desc = _pool_descs[0]
-    else:
-        scene_desc = scene_id
-
-    # 构建已指定角色说明
-    specified = [c for c in partial_characters if (c.get('name') or '').strip()]
-    char_instructions = ''
-    if specified:
-        char_instructions = '\n\n已指定角色（必须包含，完善其档案）：\n'
-        for c in specified:
-            char_instructions += f"- {c['name'].strip()}"
-            if (c.get('description') or '').strip():
-                char_instructions += f"：{c['description'].strip()}"
-            char_instructions += '\n'
-        remaining = character_count - len(specified)
-        if remaining > 0:
-            char_instructions += f'\n另需自由创作 {remaining} 位新角色。'
-
-    # 读取可用角色模型列表（有 gameobject_name 的条目）
-    available_models = []
+    """Compatibility API; the page uses durable character jobs."""
+    from src.character_generation import generate_characters as generate_cast, validate_request
+    from src.position_integration import save
+    data = request.get_json(silent=True)
     try:
-        char_file = resource_loader.resource_dir / 'characters_resource.json'
-        with open(char_file, 'r', encoding='utf-8-sig') as _f:
-            _char_data = json.load(_f)
-        for _c in _char_data:
-            gname = (_c.get('gameobject_name') or '').strip()
-            if gname:
-                _app = _c.get('appearance') or {}
-                _traits = _c.get('traits') or []
-                available_models.append({
-                    'gameobject_name': gname,
-                    'ref_name': _c.get('name', ''),
-                    'gender': _c.get('gender', ''),
-                    'traits': ', '.join(_traits) if isinstance(_traits, list) else str(_traits),
-                    'body_type': (_app.get('body_type') or '')[:60] if isinstance(_app, dict) else '',
-                    'background': (_c.get('background') or '')[:60],
-                })
-    except Exception as _e:
-        logger.warning("读取角色模型列表失败: %s", _e)
-
-    # 构建模型选择说明
-    if available_models:
-        model_list_str = '\n'.join(
-            f"  - gameobject_name: \"{m['gameobject_name']}\""
-            f"  参考形象: {m['ref_name']}({m['gender']})"
-            f"  | 特质: {m['traits']}"
-            f"  | 外形: {m['body_type']}"
-            for m in available_models
-        )
-        model_instruction = (
-            f"\n\n## 可用角色模型列表\n"
-            f"请为每个角色从下列模型中选择外形和气质最契合的一个，"
-            f"将其 gameobject_name 填入对应字段。若无合适模型则留空字符串。\n"
-            + model_list_str
-        )
-    else:
-        model_instruction = "\n\n注意：当前暂无可用角色模型，gameobject_name 字段留空字符串。"
-
-    prompt = build_character_generation_prompt(
-        character_count=character_count,
-        scene_desc=scene_desc,
-        creative_idea=creative_idea,
-        char_instructions=char_instructions,
-        model_instruction=model_instruction,
-    )
-
-    client = OpenAI(
-        api_key=os.getenv('API_KEY'),
-        base_url=os.getenv('BASE_URL', 'https://ark.cn-beijing.volces.com/api/v3'),
-        timeout=120,
-        max_retries=0,
-        http_client=httpx.Client(trust_env=False),
-    )
-    model_name = os.getenv('MODEL', 'doubao-seed-2-0-lite-260215')
-    fallback_model = os.getenv('FALLBACK_MODEL', 'doubao-seed-2-0-mini-260215')
-
+        validate_request(data)
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
     try:
-        response, used_model = _create_chat_completion_with_quota_fallback(
-            client,
-            model_name,
-            fallback_model,
-            messages=[
-                {"role": "system", "content": character_generation_system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            max_tokens=4000,
-            temperature=0.8
-        )
-        raw = response.choices[0].message.content.strip()
-
-        # 清理可能的 markdown 代码块包裹
-        cleaned = raw
-        if cleaned.startswith('```'):
-            cleaned = cleaned.split('\n', 1)[1] if '\n' in cleaned else ''
-            if '```' in cleaned:
-                cleaned = cleaned[:cleaned.rfind('```')].rstrip()
-
-        # 截取第一个 [ 到最后一个 ]
-        start = cleaned.find('[')
-        end = cleaned.rfind(']')
-        if start != -1 and end != -1:
-            cleaned = cleaned[start:end + 1]
-
-        characters = json.loads(cleaned)
-        if not isinstance(characters, list):
-            raise ValueError('AI 输出不是数组')
-
-        # 规范化：确保每个角色对象严格符合标准字段，缺失字段补空字符串
-        valid_gobj_names = {m['gameobject_name'] for m in available_models}
-
-        def normalize_char(c):
-            rels = c.get('important_relationships') or []
-            if not isinstance(rels, list):
-                rels = []
-            norm_rels = [
-                {
-                    "object": str(r.get('object') or ''),
-                    "relationship": str(r.get('relationship') or '')
-                }
-                for r in rels if isinstance(r, dict)
-            ]
-            # gameobject_name 只保留在可用列表中的值，其余清空
-            gobj = str(c.get('gameobject_name') or '').strip()
-            if valid_gobj_names and gobj not in valid_gobj_names:
-                gobj = ''
-            return {
-                "name":                    str(c.get('name') or ''),
-                "gender":                  str(c.get('gender') or ''),
-                "ip":                      str(c.get('ip') or ''),
-                "manufacturer":            str(c.get('manufacturer') or ''),
-                "background":              str(c.get('background') or ''),
-                "Faction":                 str(c.get('Faction') or ''),
-                "personality_traits":      str(c.get('personality_traits') or ''),
-                "role_position":           str(c.get('role_position') or ''),
-                "important_relationships": norm_rels,
-                "gameobject_name":         gobj,
-            }
-
-        characters = [normalize_char(c) for c in characters if isinstance(c, dict)]
-
-        # 保存文件
-        timestamp = int(datetime.now().timestamp())
-        filename = f"characters_{timestamp}.json"
-        output_dir = _output_dir
-        output_dir.mkdir(exist_ok=True)
-        with open(output_dir / filename, 'w', encoding='utf-8') as f:
-            json.dump(characters, f, ensure_ascii=False, indent=2)
-
-        return jsonify({
-            'success': True,
-            'data': characters,
-            'filename': filename,
-            'model': used_model,
-        })
-
-    except (json.JSONDecodeError, ValueError) as e:
-        logger.error("generate_characters JSON 解析失败: %s | raw=%s", e, raw[:300])
-        return jsonify({'success': False, 'error': f'AI 输出格式错误: {str(e)}'}), 500
-    except Exception as e:
-        logger.error("generate_characters 失败: %s", e)
-        return jsonify({'success': False, 'error': str(e)}), 500
+        characters, model = generate_cast(resource_loader, data)
+        filename = f"characters_{time.time_ns()}.json"
+        save(_output_dir / filename, characters)
+        return jsonify({'success': True, 'data': characters, 'filename': filename, 'model': model})
+    except ValueError as exc:
+        return jsonify({'success': False, 'error': str(exc)}), 400
+    except RuntimeError as exc:
+        logger.error("Character generation rejected: %s", exc)
+        return jsonify({'success': False, 'error': str(exc)}), 502
+    except Exception as exc:
+        logger.error("Character generation failed: category=%s", type(exc).__name__)
+        return jsonify({'success': False, 'error': '角色模型请求未完成，请稍后重试或查看任务记录。'}), 503
 
 
 @app.route('/api/generation_jobs', methods=['POST'])
@@ -588,6 +400,10 @@ def get_generation_job(job_id):
 @app.route('/api/generate', methods=['POST'])
 def generate_script():
     """生成剧本（流式输出，AutoGen 多 Agent 版）"""
+    try:
+        validate_generation_request(request.get_json(silent=True))
+    except (ValueError, TypeError) as exc:
+        return jsonify({'error': str(exc)}), 400
     session_id, request_data = _prepare_history_request(request.get_json(silent=True), '生成中')
 
     def generate():
@@ -595,7 +411,7 @@ def generate_script():
             on_error=lambda message: _registry.update_session_status(session_id, 'failed', message)
         )
         bridge.run_in_thread(
-            run_autogen_pipeline(bridge, resource_loader, request_data)
+            run_generation_pipeline(bridge, resource_loader, request_data)
         )
         yield from bridge.flask_generator()
 

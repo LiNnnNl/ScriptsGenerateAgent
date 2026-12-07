@@ -1122,6 +1122,11 @@ body {
     margin-bottom: 6px;
 }
 
+#errorMessage {
+    white-space: pre-line;
+    overflow-wrap: anywhere;
+}
+
 .result-duration {
     font-size: 0.95em;
     color: var(--gold);
@@ -2631,3 +2636,28 @@ select.cast-input optgroup {
         grid-template-columns: 1fr;
     }
 }
+/* Independent generation stages. */
+[hidden] { display: none !important; }
+.stage-selector {
+    display: grid;
+    gap: 12px;
+    padding: 22px;
+    margin-bottom: 28px;
+    border: 1px solid rgba(212, 175, 55, 0.4);
+    border-radius: 12px;
+    background: rgba(212, 175, 55, 0.05);
+}
+.stage-selector > label { color: #e9c967; font-size: 18px; font-weight: 600; }
+.stage-selector select {
+    width: 100%;
+    min-height: 44px;
+    padding: 10px 12px;
+    color: #f1eee5;
+    border: 1px solid #75663a;
+    border-radius: 6px;
+    background: #242320;
+}
+.stage-selector p { margin: 0; line-height: 1.7; color: #bcb7ac; }
+#cameraSourceSection { display: grid; gap: 10px; }
+#useCurrentScriptBtn { justify-self: start; }
+.stage-next-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-top: 18px; }

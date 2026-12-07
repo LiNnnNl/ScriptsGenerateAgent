@@ -12,6 +12,35 @@ if str(BACKEND) not in sys.path:
 
 
 class DirectorBatchedIRTests(unittest.TestCase):
+    def test_creative_brief_labels_are_not_frozen_as_character_dialogue(self):
+        from src.autogen_pipeline import _extract_fixed_dialogues, _event_manifest
+
+        text = '主题：救火\n情节：起火了，众人救火\n氛围：紧张'
+        for names in ([], ['阿海', '陈阿嬷']):
+            fixed = _extract_fixed_dialogues(text, names)
+            self.assertEqual([], fixed)
+            manifest, explicit, error = _event_manifest(text, 3, None, fixed, names)
+            self.assertIsNone(error)
+            self.assertFalse(explicit)
+            self.assertFalse(any(event.get('speaker') for act in manifest for event in act))
+
+    def test_fixed_dialogue_uses_known_cast_and_keeps_exact_text(self):
+        from src.autogen_pipeline import _extract_fixed_dialogues
+
+        long_line = '长台词必须完整保留。' * 30
+        text = f'主题：救火\n  阿海：走！\n陈阿嬷：{long_line}\n阿海：走！\n未知标签：不要冻结。'
+        rows = _extract_fixed_dialogues(text, ['阿海', '陈阿嬷'])
+        self.assertEqual([{'speaker':'阿海', 'content':'走！'},
+                          {'speaker':'陈阿嬷', 'content':long_line}], rows)
+
+    def test_fixed_dialogue_accepts_unique_short_names_and_real_reserved_names(self):
+        from src.autogen_pipeline import _extract_fixed_dialogues
+
+        rows = _extract_fixed_dialogues('艾莉：原文保留。\n主题：角色真的叫这个名字。', ['艾莉 (F-01)', '主题'])
+        self.assertEqual(['艾莉 (F-01)', '主题'], [row['speaker'] for row in rows])
+        rows = _extract_fixed_dialogues('Theme: fire\n旁白：火光冲天。\n小王：快救人！', [])
+        self.assertEqual([{'speaker':'小王', 'content':'快救人！'}], rows)
+
     def test_numbered_storyboard_is_frozen_into_bounded_event_batches(self):
         from src.autogen_pipeline import _event_batches, _event_manifest
 
@@ -279,6 +308,42 @@ class DirectorBatchedIRTests(unittest.TestCase):
 
 
 class DirectorBatchedIRAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_story_ir_retries_unknown_cast_before_freezing_without_redoing_prior_act(self):
+        import json
+        from src.autogen_pipeline import _build_story_ir
+
+        first = {'event_id':'A01E0001', 'kind':'dialogue', 'speaker':'阿海',
+                 'content':'快救人！', 'intent':'提醒同伴', 'shot_intent':'中景'}
+        unknown = {'event_id':'A02E0001', 'kind':'move', 'speaker':'', 'content':'',
+                   'move_characters':['乡邻们'], 'intent':'众人走向门口', 'shot_intent':'全景'}
+        corrected = {**unknown, 'move_characters':['阿海', '陈阿嬷'], 'intent':'阿海和陈阿嬷走向门口'}
+        run = AsyncMock(side_effect=[{'events':[first]}, {'events':[unknown]}, {'events':[corrected]}])
+        with patch('src.autogen_pipeline.create_story_ir_agent', return_value=object()), \
+             patch('src.autogen_pipeline._run_stage_agent_json_object', run):
+            result = await _build_story_ir(SimpleNamespace(put_event=lambda event:None),
+                [[{'event_id':'A01E0001'}],[{'event_id':'A02E0001'}]], False,
+                '主题：救火', {}, {}, ['阿海', '陈阿嬷'], cast_locked=True)
+        self.assertEqual(3, run.await_count)
+        self.assertEqual('快救人！', result[0][0]['content'])
+        self.assertEqual(['阿海', '陈阿嬷'], result[1][0]['move_characters'])
+        prompt = run.await_args_list[0].args[1]
+        self.assertEqual(['阿海', '陈阿嬷'], json.loads(prompt)['character_names'])
+        self.assertTrue(json.loads(prompt)['cast_locked'])
+        self.assertIn('未选择角色', run.await_args_list[2].args[1])
+
+    async def test_story_ir_rejects_unknown_speaker_but_canonicalizes_real_short_name(self):
+        from src.autogen_pipeline import _story_ir_errors, _build_story_ir
+        event = {'event_id':'A01E0001', 'kind':'dialogue', 'speaker':'乡邻',
+                 'content':'快！', 'intent':'提醒同伴', 'shot_intent':'中景'}
+        slots = [{'event_id':'A01E0001'}]
+        self.assertTrue(any('speaker' in error for error in _story_ir_errors({'events':[event]}, slots, {'艾莉 (F-01)'})))
+        event['speaker'] = '艾莉'
+        with patch('src.autogen_pipeline.create_story_ir_agent', return_value=object()), \
+             patch('src.autogen_pipeline._run_stage_agent_json_object', AsyncMock(return_value={'events':[event]})):
+            result = await _build_story_ir(SimpleNamespace(put_event=lambda event:None),
+                [slots], False, '紧急求助', {}, {}, ['艾莉 (F-01)'], cast_locked=True)
+        self.assertEqual('艾莉 (F-01)', result[0][0]['speaker'])
+
     async def test_explicit_storyboard_uses_semantic_move_classification(self):
         from src.autogen_pipeline import _build_story_ir, _event_manifest
 

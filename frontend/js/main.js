@@ -8,10 +8,99 @@ async function init() {
     loadHistory();
     const pending = localStorage.getItem('scriptGenerationJob');
     if (pending) {
+        APP_STATE.generationBusy = true;
+        checkFormComplete();
+        document.getElementById('logPanel').style.display = 'block';
         UI.addLog('info', '正在恢复上次生成任务的进度…');
-        try { await API.followGeneration(JSON.parse(pending), handleStreamData); }
-        catch (error) { UI.showError(error.message); }
+        try {
+            const saved = JSON.parse(pending);
+            if (saved.params?.generation_stage === 'characters') restoreCharacterForm(saved.params);
+            await API.followGeneration(saved, handleStreamData);
+        }
+        catch (error) { UI.showGenerationError(error.message); }
+        finally { APP_STATE.generationBusy = false; checkFormComplete(); }
     }
+}
+
+function restoreCharacterForm(params) {
+    const pool = params.scene_pool?.length ? params.scene_pool : [params.scene_id];
+    APP_STATE.scenePool = pool.filter(id => APP_STATE.scenes.some(scene => scene.id === id));
+    APP_STATE.selectedScene = APP_STATE.scenePool[0] || null;
+    UI.renderScenes(APP_STATE.scenes);
+    UI.showSceneInfo(APP_STATE.scenes.filter(scene => APP_STATE.scenePool.includes(scene.id)));
+    if (APP_STATE.scenePool.length) UI.enableStep('step2');
+    document.getElementById('creativeIdea').value = params.creative_idea || '';
+    updateCount(params.character_count || 2);
+    APP_STATE.castSlots = (params.partial_characters || []).map(character => ({
+        mode:'custom', customName:character.name, customPersonality:character.description || ''
+    }));
+    document.getElementById('generationStage').value = 'full';
+    updateGenerationStage();
+    UI.renderActSceneMap(APP_STATE.scenePool, APP_STATE.actCount);
+}
+
+const GENERATION_STAGE_LABELS = {full:'完整生成',script:'只生成剧本',positions:'生成点位',camera:'生成镜头'};
+
+function updateGenerationStage() {
+    const stage = document.getElementById('generationStage').value;
+    APP_STATE.generationStage = stage;
+    const downstream = ['positions','camera'].includes(stage);
+    const hints = {
+        full:'从创作灵感或已有剧本生成完整结果。',
+        script:'生成剧本 JSON 与角色档案；之后可使用该剧本单独生成点位或镜头。',
+        positions:'粘贴或导入已有剧本，生成站位、坐标和注视 JSON，不运行镜头规划。JSON 按原幕数处理。',
+        camera:'输入已有剧本生成镜头 JSON；有点位记录时可直接复用，没有则先补齐所需点位。'
+    };
+    document.getElementById('generationStageHint').textContent = hints[stage];
+    document.getElementById('cameraSourceSection').hidden = stage !== 'camera';
+    document.getElementById('step2').hidden = downstream;
+    document.querySelector('#castGenerateBtn').parentElement.hidden = downstream;
+    document.getElementById('castPreviewPanel').hidden = downstream;
+    document.getElementById('generateBtn').hidden = downstream;
+    document.getElementById('directorWordBtn').hidden = stage !== 'full';
+    document.querySelector('#step3 .step-title').textContent = downstream ? '输入已有剧本' : '创作灵感 / 已有剧本';
+    document.querySelector('#directGenerateBtn .btn-text').textContent = downstream ? GENERATION_STAGE_LABELS[stage] : '直接生成';
+    document.querySelector('#directGenerateBtn .btn-subtitle').textContent = downstream ? '使用输入剧本，生成所需 JSON' : '结构化已有剧本';
+    UI.enableStep('step3');
+    checkFormComplete();
+}
+
+function refreshStageSources() {
+    const select = document.getElementById('cameraSourceSession');
+    const previous = select.value;
+    select.replaceChildren(new Option('从输入剧本开始，先补齐所需点位',''));
+    for (const record of APP_STATE.historySessions || []) {
+        if (record.status === 'success' && record.files?.position_bundle) {
+            select.add(new Option(`${record.label || '未命名'} · ${record.created_at || record.session_id}`,record.session_id));
+        }
+    }
+    if ([...select.options].some(option => option.value === previous)) select.value = previous;
+}
+
+async function useHistoryForStage(sessionId, stage) {
+    if (APP_STATE.generationBusy) return;
+    try {
+        let record = (APP_STATE.historySessions || []).find(item => item.session_id === sessionId);
+        if (!record) {
+            await loadHistory();
+            record = (APP_STATE.historySessions || []).find(item => item.session_id === sessionId);
+        }
+        if (!record?.files?.script) throw Error('请先生成或打开剧本。');
+        const result = await API.getScriptContent(record.files.script);
+        if (!result.success) throw Error(result.error || '剧本加载失败');
+        document.getElementById('generationStage').value = stage;
+        document.getElementById('creativeIdea').value = JSON.stringify(result.data,null,2);
+        document.getElementById('cameraSourceSession').value = stage === 'camera' && record.files.position_bundle ? sessionId : '';
+        const ids = String(record.scene_id || '').split(',');
+        APP_STATE.scenePool = ids.filter(id => APP_STATE.scenes.some(scene => scene.id === id));
+        APP_STATE.selectedScene = APP_STATE.scenePool[0] || null;
+        APP_STATE.actScenes = result.data.map(act => act['scene information']?.where || APP_STATE.selectedScene);
+        updateActCount(result.data.length);
+        UI.renderScenes(APP_STATE.scenes);
+        updateGenerationStage();
+        if (APP_STATE.historyPanelOpen) toggleHistoryPanel();
+        document.getElementById('generationStage').scrollIntoView({behavior:'smooth'});
+    } catch (error) { UI.showError(error.message); }
 }
 
 async function loadActions() {
@@ -71,6 +160,18 @@ function checkFormComplete() {
     const castGenBtn = document.getElementById('castGenerateBtn');
     const hasScene = APP_STATE.scenePool.length > 0;
     const hasIdea = !!document.getElementById('creativeIdea').value.trim();
+    if (APP_STATE.generationBusy || localStorage.getItem('scriptGenerationJob')) {
+        for (const id of ['generateBtn','directGenerateBtn','directorWordBtn','castGenerateBtn','generationStage','cameraSourceSession','useCurrentScriptBtn']) document.getElementById(id).disabled = true;
+        return;
+    }
+    for (const id of ['generationStage','cameraSourceSession','useCurrentScriptBtn']) document.getElementById(id).disabled = false;
+    const stage = APP_STATE.generationStage;
+    if (['positions','camera'].includes(stage)) {
+        const reuse = stage === 'camera' && !!document.getElementById('cameraSourceSession').value;
+        document.getElementById('directGenerateBtn').disabled = !((hasScene && hasIdea) || reuse);
+        UI.enableStep('step3');
+        return;
+    }
     if (hasScene) {
         UI.enableStep('step3');
         castGenBtn.disabled = false;
@@ -129,9 +230,15 @@ function selectScriptTone(toneId) {
 
 // 生成角色档案
 async function generateCast() {
+    if (APP_STATE.generationBusy) return;
     const castGenBtn = document.getElementById('castGenerateBtn');
-    castGenBtn.disabled = true;
-    castGenBtn.querySelector('.btn-text').textContent = 'GENERATING...';
+    APP_STATE.generationBusy = true;
+    checkFormComplete();
+    castGenBtn.querySelector('.btn-text').textContent = '正在生成角色…';
+    UI.hideResults();
+    UI.clearLog();
+    document.getElementById('logPanel').style.display = 'block';
+    UI.addLog('info','角色生成任务已启动，完成的批次会保存在服务器，刷新后可恢复进度。');
 
     // 收集部分指定角色（作为 AI 创作提示）
     const partialChars = (APP_STATE.castSlots || [])
@@ -141,7 +248,6 @@ async function generateCast() {
             description: (s.customPersonality || s.customBackground || '').trim()
         }));
 
-    let succeeded = false;
     try {
         const result = await API.generateCharacters({
             scene_id: APP_STATE.selectedScene,
@@ -149,43 +255,46 @@ async function generateCast() {
             character_count: APP_STATE.requiredCharacterCount || 2,
             creative_idea: document.getElementById('creativeIdea').value.trim(),
             partial_characters: partialChars
-        });
+        }, handleStreamData);
 
         if (result.success) {
-            succeeded = true;
             APP_STATE.generatedCharacters = result.data;
             APP_STATE.currentCharactersFilename = result.filename;
             UI.renderCastPreview(result.data);
             UI.enableGenerateBtn();
-        } else {
-            alert('生成角色失败：' + (result.error || '未知错误'));
         }
     } catch (e) {
-        alert('网络错误：' + e.message);
+        UI.showGenerationError(e.message);
     } finally {
-        castGenBtn.querySelector('.btn-text').textContent = 'GENERATE CAST';
-        if (!succeeded) castGenBtn.disabled = false;
+        castGenBtn.querySelector('.btn-text').textContent = '生成角色';
+        APP_STATE.generationBusy = false;
+        checkFormComplete();
     }
 }
 
 
 // 生成剧本
 async function generateScript(directMode = false) {
+    if (APP_STATE.generationBusy) return;
+    const stage = APP_STATE.generationStage;
+    const downstream = ['positions','camera'].includes(stage);
+    if (downstream) directMode = true;
     const generateBtn = document.getElementById(directMode ? 'directGenerateBtn' : 'generateBtn');
 
-    if (directMode && !document.getElementById('creativeIdea').value.trim()) {
+    if (directMode && !document.getElementById('creativeIdea').value.trim() && !(stage === 'camera' && document.getElementById('cameraSourceSession').value)) {
         alert('请先在创作灵感输入框中粘贴你的完整剧本（JSON、Markdown 分镜表或纯文本）。');
         return;
     }
 
-    generateBtn.disabled = true;
+    APP_STATE.generationBusy = true;
+    checkFormComplete();
 
     UI.hideResults();
     UI.clearLog();
     document.getElementById('logPanel').style.display = 'block';
 
     // 开始日志
-    UI.addLog('info', directMode ? '⚡ 直接模式：按你提供的剧本生成（跳过头脑风暴与创作）...' : '🚀 开始生成剧本...');
+    UI.addLog('info', `${GENERATION_STAGE_LABELS[stage]}：${directMode ? '使用已有剧本' : '开始创作'}…`);
     if (APP_STATE.generatedCharacters && APP_STATE.generatedCharacters.length > 0) {
         UI.addLog('info', `角色: ${APP_STATE.generatedCharacters.map(c => c.name).join(', ')}`);
     }
@@ -201,7 +310,6 @@ async function generateScript(directMode = false) {
         UI.addLog('info', `剧情倾向: ${getScriptToneLabel()}（按钮锁定）`);
     }
 
-    let succeeded = false;
     try {
         UI.addLog('info', '📡 正在连接 AI 服务...');
 
@@ -217,17 +325,16 @@ async function generateScript(directMode = false) {
             shot_style_reference: document.getElementById('shotStyleReference').value.trim(),
             required_character_count: APP_STATE.requiredCharacterCount,
             act_count: APP_STATE.actCount,
-            direct_mode: directMode
-        }, (data) => {
-            if (data.type === 'success') succeeded = true;
-            handleStreamData(data);
-        });
+            direct_mode: directMode,
+            generation_stage: stage,
+            source_session_id: stage === 'camera' ? document.getElementById('cameraSourceSession').value || null : null
+        }, handleStreamData);
 
     } catch (error) {
-        UI.addLog('error', '❌ 生成失败: ' + error.message);
-        UI.showError('生成失败: ' + error.message);
+        UI.showGenerationError(error.message);
     } finally {
-        if (!succeeded) generateBtn.disabled = false;
+        APP_STATE.generationBusy = false;
+        checkFormComplete();
     }
 }
 
@@ -278,8 +385,7 @@ async function generateDirectorWord() {
             }
         });
     } catch (error) {
-        UI.addLog('error', '❌ 导演 Word 生成失败: ' + error.message);
-        UI.showError('导演 Word 生成失败: ' + error.message);
+        UI.showGenerationError(error.message);
     } finally {
         if (!succeeded) btn.disabled = false;
     }
@@ -315,8 +421,18 @@ function handleStreamData(data) {
             data: data.latest_scenes || data.scenes || [],
         });
     } else if (data.type === 'success') {
+        if (data.generation_stage === 'characters') {
+            APP_STATE.generatedCharacters = data.data;
+            APP_STATE.currentCharactersFilename = data.filename;
+            UI.renderCastPreview(data.data);
+            document.getElementById('downloadCastBtn').style.display = '';
+            UI.addLog('success',`角色档案已生成并校验：${data.data.length} 位角色。`);
+            loadHistory();
+            return;
+        }
         const needsReview = (data.warnings || []).some(warning => warning.code === 'AUTHORED_DISTANCE_MISMATCH');
-        UI.addLog(needsReview ? 'warning' : 'success', needsReview ? '剧本与走位已生成，但距离要求有偏差，请查看检查报告。' : '✅ 剧本生成成功！');
+        const stageLabel = GENERATION_STAGE_LABELS[data.generation_stage || 'full'];
+        UI.addLog(needsReview ? 'warning' : 'success', needsReview ? '剧本与走位已生成，但距离要求有偏差，请查看检查报告。' : `✅ ${stageLabel}完成！`);
         UI.addLog('success', `📁 剧本文件: ${data.filename}`);
         if (data.mode === 'director_word') {
             APP_STATE.currentSessionId = data.session_id || null;
@@ -347,6 +463,7 @@ function handleStreamData(data) {
             UI.addLog('success', `🎥 镜头脚本: ${data.camera_script_filename}`);
         }
         UI.showSuccess(data.filename, data.actors_profile_filename, data.position_filename, [], data.position_plan_filename, data.position_detail_filename, data.camera_script_filename, data.estimated_duration, data.title);
+        document.querySelector('#resultPanel .result-title').textContent = `${stageLabel}完成！`;
         UI.showPositionDelivery(data.position_files || {}, data.position_mode, data.warnings || []);
         for (const warning of data.warnings || []) {
             UI.addLog('warning', warning.code === 'unity_pending'
@@ -357,17 +474,39 @@ function handleStreamData(data) {
         loadScriptEditor(data.filename);
         loadHistory();
     } else if (data.type === 'error') {
-        UI.addLog('error', '❌ ' + data.message);
-        if (data.details) {
-            UI.addLog('error', JSON.stringify(data.details, null, 2));
-        }
-        UI.showError(data.message, data.details);
+        UI.showGenerationError(data.message, data.details);
         loadHistory();
     }
 }
 
 // 设置事件监听
 function setupEventListeners() {
+    document.getElementById('generationStage').addEventListener('change', updateGenerationStage);
+    document.getElementById('cameraSourceSession').addEventListener('change', async event => {
+        if (event.target.value) await useHistoryForStage(event.target.value, 'camera');
+        checkFormComplete();
+    });
+    document.getElementById('useCurrentScriptBtn').addEventListener('click', () => {
+        if (!Array.isArray(APP_STATE.currentScriptData) || !APP_STATE.currentScriptData.length) {
+            UI.showError('请先打开本地剧本或从生成记录中加载剧本。'); return;
+        }
+        document.getElementById('creativeIdea').value = JSON.stringify(APP_STATE.currentScriptData,null,2);
+        document.getElementById('cameraSourceSession').value = '';
+        const ids = [...new Set(APP_STATE.currentScriptData.map(act => act['scene information']?.where))]
+            .filter(id => APP_STATE.scenes.some(scene => scene.id === id));
+        if (!APP_STATE.scenePool.length && ids.length) {
+            APP_STATE.scenePool = ids;
+            APP_STATE.selectedScene = ids[0];
+            UI.renderScenes(APP_STATE.scenes);
+        }
+        updateActCount(APP_STATE.currentScriptData.length);
+        checkFormComplete();
+    });
+    document.getElementById('downloadScriptJsonBtn').addEventListener('click', () => {
+        if (APP_STATE.currentFilename) API.downloadFile(APP_STATE.currentFilename);
+    });
+    document.getElementById('nextPositionsBtn').addEventListener('click', () => useHistoryForStage(APP_STATE.currentSessionId,'positions'));
+    document.getElementById('nextCameraBtn').addEventListener('click', () => useHistoryForStage(APP_STATE.currentSessionId,'camera'));
     document.getElementById('showUnavailableScenes').addEventListener('change', (e) => {
         APP_STATE.showUnavailableScenes = e.target.checked;
         UI.renderScenes(APP_STATE.scenes);
@@ -541,13 +680,13 @@ function setupEventListeners() {
             });
             const result = await response.json();
             if (!response.ok || !result.valid) {
-                alert((result.errors || []).map(e => `${e.path}: ${e.message}`).join('\n'));
+                alert(UI.formatValidationErrors(result.errors) || UI.formatGenerationError(result.error || '剧本校验失败。'));
                 return;
             }
             APP_STATE.currentScriptData = result.data;
             if (result.warnings.length) alert(result.warnings.map(w => `${w.code}: ${w.message}`).join('\n'));
         } catch (error) {
-            alert(`剧本校验失败：${error.message}`);
+            alert(`剧本校验失败：${UI.formatGenerationError(error.message)}`);
             return;
         }
         const blob = new Blob(
@@ -671,6 +810,7 @@ async function loadHistory() {
         if (result.success) {
             APP_STATE.historySessions = result.data || [];
             UI.renderHistoryPanel(APP_STATE.historySessions);
+            refreshStageSources();
         }
     } catch (e) {
         console.error('加载历史记录失败:', e);
@@ -687,6 +827,9 @@ function refillHistoryForm(sessionId) {
     }
 
     document.getElementById('creativeIdea').value = data.creative_idea || '';
+    document.getElementById('generationStage').value = data.generation_stage === 'characters' ? 'full' : data.generation_stage || 'full';
+    document.getElementById('cameraSourceSession').value = data.source_session_id || '';
+    updateGenerationStage();
     document.getElementById('shotStyleReference').value = data.shot_style_reference || '';
 
     const language = data.dialogue_language || 'mandarin';
@@ -711,7 +854,7 @@ function refillHistoryForm(sessionId) {
     UI.renderScenes(APP_STATE.scenes);
     UI.showSceneInfo(APP_STATE.scenePool.map(id => APP_STATE.scenes.find(scene => scene.id === id)).filter(Boolean));
 
-    const characterCount = Math.min(10, Math.max(1, Number(data.required_character_count) || 2));
+    const characterCount = Math.min(10, Math.max(1, Number(data.character_count || data.required_character_count) || 2));
     updateCount(characterCount);
     const characters = Array.isArray(data.custom_characters) ? data.custom_characters : [];
     APP_STATE.generatedCharacters = characters.length ? characters.map(character => ({...character})) : null;

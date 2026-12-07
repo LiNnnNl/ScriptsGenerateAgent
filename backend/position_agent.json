@@ -1,10 +1,13 @@
 {
   "enabled": true,
   "home": "/mnt/data/lzf/position-planning",
-  "release": "releases/20261103-api-checked-linux-epsilon",
+  "release": "releases/20261201-lotustown-corridor",
   "env_file": "model.env",
   "model": "glm-5.3-flash",
-  "scenes": {"MinNan": "inputs/scenes/MinNan"},
+  "scenes": {
+    "MinNan": "inputs/scenes/MinNan",
+    "LotusTown": "inputs/scenes/LotusTown"
+  },
   "max_turns": 32,
   "max_calls": 64,
   "max_total_tokens": 5000000,
