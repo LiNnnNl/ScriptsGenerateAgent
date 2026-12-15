@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from .resource_loader import POSTURE_TRANSITION_TARGETS, load_emotion_libraries
 from .position_metadata import normalize_position_metadata, validate_position_metadata
+from .scene_segments import is_empty_shot
 
 Text = Annotated[str, Field(min_length=1, pattern=r"\S")]
 TrackID = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")]
@@ -411,7 +412,9 @@ def validate_script(script, resource_loader=None, *, final=True, act_count=None,
                 require(isinstance(event.get("content"), str) and bool(event["content"].strip()), path + ".content", "REQUIRED", "说话事件必须有非空台词")
             elif not moving:
                 require(event.get("speaker") == "" and isinstance(event.get("content"), str), path, "SILENT_EVENT", "无说话人事件必须有空 speaker 和字符串 content")
-                require("duration" in event and event.get("actions") == [], path, "SILENT_EVENT", "无说话人事件必须有正数 duration 和 actions=[]")
+                require("duration" in event, path, "SILENT_EVENT", "无说话人事件必须有正数 duration")
+                if is_empty_shot(event):
+                    require(event.get("actions") == [], path, "SILENT_EVENT", "环境空镜的 actions 必须为空")
             if not moving:
                 require("actions" in event, path, "REQUIRED", "非移动事件必须有 actions")
             elif not speaking:
@@ -467,7 +470,8 @@ def validate_script(script, resource_loader=None, *, final=True, act_count=None,
                 ap = f"{path}.actions[{ai}]"
                 require(c in who, ap, "CHARACTER_REFERENCE", "动作角色不在场", who)
                 require(action["state"] == states.get(c), ap, "POSTURE_CONTINUITY", "state 必须为执行动作前的姿态")
-                if resource_loader:
+                descriptive_only = not action["action"] and bool(action.get("motion_detail", "").strip()) and "then-interact" not in action
+                if resource_loader and not descriptive_only:
                     candidates = {a.action_id for a in resource_loader.actions if a.is_compatible_with_state(action["state"])}
                     if resource_loader.actions and not candidates:
                         require(False, ap + '.action', 'NO_COMPATIBLE_ACTION', '动作库非空，但当前姿态没有可用动作', [])

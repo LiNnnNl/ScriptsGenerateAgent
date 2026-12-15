@@ -28,14 +28,14 @@
 | confidence / reason | 必需 | 0~1 数字 / 非空字符串；补默认值不意味着模型真实置信度 |
 | shot_description | 必需 / 字符串 | 中间稿可空，最终必须有非空画面描述 |
 | speaker / content | 条件必需 / 字符串 | 说话人为 who 成员、台词非空；无说话人事件 speaker=""，content 保留原文或“无台词” |
-| actions[] | 非移动事件必需 | 可空；每项 character、state、action 必需，motion_detail 可选字符串，then-interact 可选 |
+| actions[] | 非移动事件必需 | 可空；每项 character、state、action 必需，motion_detail 可选字符串，then-interact 可选。动作资源待补时，可用空 action 和非空 motion_detail 保存表演说明 |
 | move[] | 移动事件必需 | 非空；每项 character、destination，可选 then-interact；不与 actions 同时存在 |
 | duration | 无说话人事件必需 | 正数秒，默认 5；旧输入 "3s" 可转换为 3 |
 | language_track | 启用 language_config 后的说话事件必需 | 引用当前幕 tracks[].id；未启用语言配置时不得单独出现 |
 | content_variants | 启用 language_config 后的说话事件必需 | 必须恰好覆盖全部 tracks.id 且译文非空；content 等于当前轨道译文 |
 | then-interact | 可选 | 可在事件、actions[]、move[]；对象或非空对象数组 |
 
-事件类型互斥：普通说话有 speaker/content/actions；纯移动只有 move（无 speaker/content/actions）；边走边说有 move/speaker/content（无 actions）；无说话人事件无 move，有空 speaker、字符串 content、duration、空 actions。
+事件类型互斥：普通说话有 speaker/content/actions；纯移动只有 move（无 speaker/content/actions）；边走边说有 move/speaker/content（无 actions）；无说话人事件无 move，有空 speaker、字符串 content 和 duration。有角色表演时保留 actions 和人物镜头，明确的环境空镜使用 actions=[] 和场景机位。
 
 ## 固定集合及资源
 
@@ -90,3 +90,14 @@
 - 最终主剧本剥离 shot/shot_type/Follow/camera 等摄影中间参数；独立 camera_script.scenes[].shot_index 对应幕索引。多幕位置文件为 `{"scenes":[...]}`，单幕保留旧对象形态。
 - 文档示例语法错误仅修正 JSON 语法；state 采用原文动作前状态；无说话人按用户选择允许“无台词”，数字时长；运镜按正文单预设，舍弃矛盾的 motion_sequence 示例。
 - 校验能证明结构、取值与引用一致性，不能证明动画素材兼容、Unity 场景可达性、配音质量或故事美学。Unity 对接项见 unity_contract_changes.md。
+
+## 开拍四文件导出
+
+「开拍」的完成条件是四份 UTF-8 JSON 通过剧本、资源、镜头和点位引用校验。`backend/src/standard_delivery.py` 先写入暂存目录，再由管线发布到 `backend/outputs/deliveries/<run_id>/files/`。结果页和历史记录的「下载全部」返回这四份文件组成的 ZIP，也可分别下载。已有标准 ZIP 的历史记录沿用该包。空间解对应一个场景，多幕按 `act_001/`、`act_002/` 等目录交付。
+
+- `script.json` 以语言轨道为键保存原对白，`performance` 合并动作和情绪。`move.destination` 和 `route`、`current position` 均引用本幕空间解的点位。镜头与剧本使用同一幕内的 `event_index`。
+- `spatial_solution.json` 引用本幕的 `script_id` 和底层计划。原生坐标、旋转、地面模式、楼层、身体朝向空间和 Unity 验证绑定沿用实际求解结果。兼容链路必须使用 ScenePackage 中已验证可站立的 `nav_position` 生成完整 XYZ，并交付真实的区域和网格 ID；未接入导航数据的历史锚点坐标不再转成新空间解。所有新点位（含预览）必须有 `root_rotation_space="body_facing_world"`、三个有限数值组成的 `rotation`，模型补偿为 0，旋转不得为 `null`。兼容朝向按规划目标、移动方向、人物已有朝向的优先级计算，均无依据时默认 `[0,0,0]`，`rotation_source` 记录来源。兼容预览的 `geometry_validated` 和 `executable` 都为 `false`，坐跪动画接触仍待 Unity 验收。含任一待验收场景时整包标记为预览。
+- 新版场景包缺少剧本所需的坐姿或跪姿支撑时，可从同一场景导出的可站立地面网格安排预览点。此时剧本保留原表演，地面点位的几何与执行标记均为 `false`，检查报告记录缺少的支撑。预览不会被历史记录当作已审批点位复用。
+- `camera_script.json` 的每个事件用 `shot_sequence` 保存镜头。原文的显式编号镜头与输出事件匹配时，按原文保留景别、时长、固定或跟拍要求。没有指定时长时用台词长度估算，沿用空镜默认时长。
+- `actors_profile.json` 使用该幕的实际角色名称和模型映射。摄影阶段在内存中使用旧站位规划与详情，独立规划任务仍可复用保留在 `support/` 下的原生审批数据。
+- 普通动作缺失或与当前姿态不兼容时，先尝试动作库中的同类动作，再尝试可用的自然待机动作。动作资源仍待补时保留原画面与表演说明。正式走位审批前完成资源替换，姿态转换和绑定交互仍按原合同校验。

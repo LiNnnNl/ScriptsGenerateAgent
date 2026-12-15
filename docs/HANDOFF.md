@@ -23,6 +23,10 @@
    `.env.example` 旧豆包配置仅适用于明确关闭 native 的兼容模式。
 5. 设置 `POSITION_AGENT_FONT` 指向 Noto CJK 字体。当前配置使用 `inputs/scenes/MinNan` 和 `inputs/scenes/LotusTown` 的私有场景包。莲花古镇在网站使用 `LotusTown`，由 `20261201-lotustown-corridor` 修正“走廊”被作为移动证据的问题。
 
+兼容模式同样需要真实地面导出。可在 `POSITION_AGENT_CONFIG` 的 `home`/`scenes` 中绑定 ScenePackage，或将每个场景的 `*_scene_grid.json` 与其引用的导航文件放在 `backend/resources/scene_exports/<scene_id>/`。使用已验证可站立网格的 `nav_position` 作为完整 XYZ，锚点仅作为 XZ 偏好。缺少场景包、没有有效候选或多楼层无法区分时明确失败。导航文件与网格必须具有相同的 `scene_id`、`export_id`。原生任务另检查点位高度，异常不改写批准文件。上述导出数据须与 Unity 中实际使用的场景和导航烘焙一致。
+
+新生成空间解的每个点位均包含 `root_rotation_space="body_facing_world"` 和非空三数值 `rotation`，包括兼容和缺支撑预览。兼容链路根据最终地面点与规划目标计算朝向，没有目标时使用移动方向或已有朝向，仍无法推断时默认世界 +Z，并记录 `rotation_source`。发布前检查字段和数值，不再生成空旋转。已有历史包保持原样。
+
 ```bash
 # 仓库根目录，已配置好私有模型与站位路径后
 python3.11 -m venv venv
@@ -45,6 +49,8 @@ Flask 同时提供 `/script/` 前端与 API，生产不需要另开 8080。
 - 当前一次一个活动任务。状态在 `backend/outputs/.jobs`，产物也在 outputs；备份必须包含隐藏目录。
 - 原生四文件为 script、blocking_plan、spatial_solution、attention_plan；不能直接编辑正式交付破坏审批哈希。
   镜头引用 placement_id，身体朝向 body_facing_world。修改剧本应重新规划。
+- 完整生成成功后，「下载全部」同时提供 `script.json`、`spatial_solution.json`、`camera_script.json` 和 `actors_profile.json`。同一套文件可在结果页分别下载。标记「点位待验收」的包需完成 Unity 空间校验后再拍摄。见[四文件导出合同](script_contract.md#开拍四文件导出)。
+- 场景缺少坐姿或跪姿支撑时可生成地面点位预览和完整剧本，检查报告记录待适配资源。无台词表演与真正空镜分别保留。普通动作可按执行前姿态从现有资源库替换。
 - 动作资源在 `backend/resources/actions_resource.json`，是 JSON 索引；不在剧本生成中调用 HY-Motion 推理。
   对应 FBX/Unity 动画资产另行交接，不能凭索引推断文件齐全。
 - Unity pending / can_execute=false 仍需 Unity 实测，不能宣称可执行。

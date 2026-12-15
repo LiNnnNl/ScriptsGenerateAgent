@@ -22,10 +22,10 @@ def _log(bridge, message, phase='progress'):
 def load_position_session(session_id, destination):
     """Read an approved history bundle into a new job, keeping old bytes intact."""
     session = registry.load_registry().get('sessions', {}).get(session_id)
-    name = (session or {}).get('files', {}).get('position_bundle')
-    if not session or session.get('status') != 'success' or not isinstance(name, str) or Path(name).name != name:
+    bundle = registry.support_path(OUTPUTS, session, 'position_bundle')
+    if not session or session.get('status') != 'success' or bundle is None or not bundle.is_file():
         raise ValueError('这条记录没有可复用的新版点位交付包。')
-    bundle = (OUTPUTS / name).resolve()
+    bundle = bundle.resolve()
     bundle.relative_to(OUTPUTS.resolve())
     with zipfile.ZipFile(bundle) as archive:
         members = archive.infolist()
@@ -142,8 +142,11 @@ async def run_asset_stage_pipeline(bridge, loader, params):
             script_id = f'S{timestamp}_A{index + 1:03d}'
             source = _native_source(draft, script_id) if was_native else position.narrative_input(draft, script_id, context)
             _log(bridge, f'第 {index + 1}/{len(prepared)} 幕：规划站位、坐标与注视。', 'position_start')
-            native = await asyncio.to_thread(position.run_position, source, scene_id,
-                                           f'stage-{timestamp}-act-{index + 1}', progress)
+            job_id = f'stage-{timestamp}-act-{index + 1}'
+            if was_native:
+                native = await asyncio.to_thread(position.run_position, source, scene_id, job_id, progress)
+            else:
+                native = await asyncio.to_thread(position.run_position_for_draft, source, draft, scene_id, job_id, progress, context)
             if not was_native:
                 native['editorial'] = copy.deepcopy(draft)
                 position.validate_motion_continuity(native, draft)
@@ -181,11 +184,12 @@ async def run_asset_stage_pipeline(bridge, loader, params):
         files['camera_script'] = f'camera_script_{timestamp}.json'
         position.save(pending / files['camera_script'], camera)
     native_files = position.publish_artifacts(pending, timestamp, natives, camera)
+    position_mode = position.mode_for_scenes(natives)
     files.update(native_files)
     warnings = [warning for native in natives for warning in position.audit_authored_distances(native)]
     warnings.extend({'code': issue['code'], 'message': issue['message']} for native in natives for issue in native['final'].get('open_issues', []))
     position.save(pending / files['validation'], {'valid': True, 'errors': [], 'warnings': warnings,
-                  'generation_stage': stage, 'position_mode': 'native-v2',
+                  'generation_stage': stage, 'position_mode': position_mode,
                   'can_execute': all(native['final']['capabilities'].get('can_execute', False) for native in natives)})
     # Publish only after the same native hashes and references have passed.
     for filename in files.values():
@@ -197,5 +201,5 @@ async def run_asset_stage_pipeline(bridge, loader, params):
     bridge.put_event({'type': 'success', 'generation_stage': stage, 'title': title,
         'session_id': session_id, 'filename': files['script'], 'camera_script_filename': files.get('camera_script'),
         'position_plan_filename': files['position_plan'], 'position_detail_filename': files['position_detail'],
-        'validation_filename': files['validation'], 'position_mode': 'native-v2',
+        'validation_filename': files['validation'], 'position_mode': position_mode,
         'position_files': native_files, 'warnings': warnings})

@@ -1,7 +1,6 @@
 """Durable generation jobs; browser and web-worker lifetimes are independent."""
 from __future__ import annotations
 
-import fcntl
 import json
 import logging
 import os
@@ -13,6 +12,11 @@ import time
 
 from .position_integration import read, save
 
+if os.name == 'nt':
+    import msvcrt
+else:
+    import fcntl
+
 BACKEND = Path(__file__).resolve().parents[1]
 JOBS = BACKEND / 'outputs/.jobs'
 
@@ -23,9 +27,37 @@ def directory(job_id):
     return JOBS / job_id
 
 
-def alive(job, pid):
-    if not isinstance(pid, int):
+def _windows_process_start(pid):
+    """Identify a live worker across web restarts and protect against PID reuse."""
+    from ctypes import WinDLL, byref, wintypes
+
+    kernel = WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (wintypes.LPFILETIME,) * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if kernel.WaitForSingleObject(handle, 0) != 0x102:  # WAIT_TIMEOUT means still running.
+            return None
+        if kernel.GetProcessTimes(handle, byref(created), byref(exited), byref(system), byref(user)):
+            return (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def alive(job, pid, process_start=None):
+    if type(pid) is not int or pid <= 0:
         return False
+    if os.name == 'nt':
+        return type(process_start) is int and _windows_process_start(pid) == process_start
     try:
         command = Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')
         return b'src.generation_jobs' in command and str(job).encode() in command
@@ -36,7 +68,7 @@ def alive(job, pid):
 def status(job_id, cursor=0):
     folder = directory(job_id)
     state = read(folder/'state.json')
-    if state['state'] == 'running' and not alive(folder, state.get('pid')):
+    if state['state'] == 'running' and not alive(folder, state.get('pid'), state.get('process_start')):
         state = {**state, 'state': 'interrupted', 'error': '生成进程已停止，已保存阶段结果；请检查任务后再重新生成。'}
     events, offset = [], max(0, int(cursor))
     partial = False
@@ -75,8 +107,12 @@ def submit(job_id, params):
     validate_request(params)
     folder = directory(job_id)
     JOBS.mkdir(parents=True, exist_ok=True)
-    with (JOBS/'admission.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (JOBS/'admission.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         if folder.exists():
             if read(folder/'request.json') != params:
                 raise ValueError('同一任务编号不能提交不同内容。')
@@ -92,11 +128,15 @@ def submit(job_id, params):
         registry.register_session(sid, {}, scene_id=','.join(params.get('scene_pool') or [params.get('scene_id', '')]),
             act_count=params.get('act_count', 1), label='生成中', form_data=registry.snapshot_form_data(params), status='running')
         try:
+            launch = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {'start_new_session': True}
             with (folder/'worker.log').open('ab') as log:
-                worker = subprocess.Popen([sys.executable, '-m', 'src.generation_jobs', 'worker', str(folder)],
-                    cwd=BACKEND, stdout=log, stderr=log, start_new_session=True)
+                worker = subprocess.Popen([sys.executable, '-B', '-m', 'src.generation_jobs', 'worker', str(folder)],
+                    cwd=BACKEND, stdout=log, stderr=log, **launch)
             # Worker waits for this record before starting, avoiding lost terminal states.
-            save(folder/'state.json', {'job_id': job_id, 'session_id': sid, 'state': 'running', 'pid': worker.pid})
+            state = {'job_id': job_id, 'session_id': sid, 'state': 'running', 'pid': worker.pid}
+            if os.name == 'nt':
+                state['process_start'] = _windows_process_start(worker.pid)
+            save(folder/'state.json', state)
         except Exception:
             save(folder/'state.json', {'job_id': job_id, 'session_id': sid, 'state': 'failed', 'error': '启动生成任务失败。'})
             registry.update_session_status(sid, 'failed', '启动生成任务失败。')

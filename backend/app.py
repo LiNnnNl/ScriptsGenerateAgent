@@ -15,7 +15,9 @@ from flask_cors import CORS
 import json
 import logging
 import time
+import zipfile
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / '.env')
@@ -27,6 +29,7 @@ from src.autogen_pipeline import run_autogen_pipeline
 from src.generation_stages import run_generation_pipeline, validate_request as validate_generation_request
 from src.director_word_pipeline import run_director_word_pipeline
 from src import registry as _registry
+from src.standard_delivery import ARCHIVE_NAME, STANDARD_FILES, delivery_directory, standard_members
 from src.word_exporter import export_script_to_word
 
 # 加载环境变量
@@ -443,18 +446,53 @@ def generate_director_word():
     )
 
 
+def _output_file(filename, directory=None):
+    """Resolve a single generated file without following it outside the output directory."""
+    if not filename or filename in {'.', '..'} or any(char in filename for char in '/\\:'):
+        return None
+    output = _output_dir.resolve()
+    folder = (directory or output).resolve()
+    if not folder.is_relative_to(output):
+        return None
+    path = (folder / filename).resolve()
+    return path if path.parent == folder and path.is_file() else None
+
+
 @app.route('/api/script_content/<filename>', methods=['GET'])
 def get_script_content(filename):
     """返回生成的剧本 JSON 内容（供前端编辑器加载）"""
     try:
-        filepath = _output_dir / filename
-        if not filepath.exists() or filepath.suffix != '.json':
+        filepath = _output_file(filename)
+        if filepath is None or filepath.suffix != '.json':
             return jsonify({'success': False, 'error': '文件不存在'}), 404
         with open(filepath, 'r', encoding='utf-8') as f:
             content = json.load(f)
         return jsonify({'success': True, 'data': content})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
+
+
+@app.route('/api/script_content/session/<session_id>', methods=['GET'])
+def get_session_script_content(session_id):
+    session = _registry.load_registry().get('sessions', {}).get(session_id)
+    if not session:
+        return jsonify({'success': False, 'error': '会话剧本不存在'}), 404
+    try:
+        if request.args.get('source') != 'planning':
+            delivery = _session_delivery(session)
+            if delivery:
+                acts = []
+                for name in delivery['members']:
+                    if Path(name).name == STANDARD_FILES['script']:
+                        acts.extend(json.loads(_read_delivery_member(session, delivery, name)))
+                return jsonify({'success': True, 'data': acts})
+        path = _registry.support_path(_output_dir, session, 'script')
+        if path is not None and path.is_file():
+            with path.open(encoding='utf-8') as stream:
+                return jsonify({'success': True, 'data': json.load(stream)})
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile):
+        return jsonify({'success': False, 'error': '会话剧本暂时无法读取'}), 422
+    return jsonify({'success': False, 'error': '会话剧本不存在'}), 404
 
 
 @app.route('/api/validate_script', methods=['POST'])
@@ -494,8 +532,12 @@ def character_image(gameobject_name):
 def download_file(filename):
     """下载生成的脚本文件"""
     try:
-        filepath = _output_dir / filename
-        if not filepath.exists():
+        filepath = _output_file(filename)
+        standard_archive = ARCHIVE_NAME.fullmatch(filename)
+        if filepath is None and standard_archive:
+            directory = delivery_directory(_output_dir, {'run_id': standard_archive[2]})
+            filepath = _output_file(filename, directory)
+        if filepath is None:
             return jsonify({
                 'success': False,
                 'error': '文件不存在'
@@ -544,6 +586,16 @@ def get_history():
     """返回历史生成会话列表（按时间倒序）"""
     try:
         sessions = _registry.list_sessions_desc()
+        for session in sessions:
+            session['position_reusable'] = _registry.support_path(_output_dir, session, 'position_bundle') is not None
+            session.pop('support_files', None)
+            try:
+                delivery = _session_delivery(session)
+            except (ValueError, OSError, zipfile.BadZipFile):
+                continue
+            if delivery:
+                session['delivery'] = delivery
+                session['files'] = STANDARD_FILES.copy()
         return jsonify({'success': True, 'data': sessions})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
@@ -565,24 +617,28 @@ def update_history_label(session_id):
 
 @app.route('/api/download_session/<session_id>', methods=['GET'])
 def download_session_zip(session_id):
-    """打包下载某次生成会话的所有输出文件（剧本/角色档案/位置规划/摄影脚本等）"""
-    import io, zipfile
+    """Download the four-file delivery, or the artifacts of an independent stage."""
     try:
         data = _registry.load_registry()
         session = data.get("sessions", {}).get(session_id)
         if not session:
             return jsonify({'success': False, 'error': '会话不存在'}), 404
 
+        delivery_archive = _session_delivery_archive(session)
+        if delivery_archive is not None:
+            if not delivery_archive.is_file():
+                return jsonify({'success': False, 'error': '四文件交付包不存在'}), 404
+            return send_file(delivery_archive, as_attachment=True, download_name=f'session_{session_id}.zip',
+                             mimetype='application/zip')
+
         files_info = session.get("files", {})
         word_export = session.get("word_export")
 
         output_dir = _output_dir
-        buf = io.BytesIO()
+        buf = BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
             # 收集所有文件
-            keys = list(files_info)
-            for key in keys:
-                fname = files_info.get(key)
+            for fname in files_info.values():
                 if fname:
                     fpath = output_dir / fname
                     if fpath.exists():
@@ -605,20 +661,67 @@ def download_session_zip(session_id):
         return jsonify({'success': False, 'error': str(e)}), 500
 
 
+def _session_delivery_archive(session):
+    delivery = session.get('delivery')
+    archive = (delivery or session.get('files', {})).get('archive' if delivery else 'standard_bundle')
+    if not archive:
+        return None
+    match = ARCHIVE_NAME.fullmatch(archive)
+    if not match or (delivery and match[2] != delivery['run_id']):
+        raise ValueError('四文件交付包名称无效。')
+    root = delivery_directory(_output_dir, delivery) if delivery else _output_dir
+    return root / archive
+
+
+def _session_delivery(session):
+    archive = _session_delivery_archive(session)
+    if archive is None or not archive.is_file():
+        return None
+    if session.get('delivery'):
+        delivery = session['delivery']
+        return {**delivery, 'members': standard_members(delivery['members'])}
+    with zipfile.ZipFile(archive) as package:
+        members = standard_members(package.namelist())
+    return {'archive': archive.name, 'members': members, 'preview': archive.name.startswith('standard_preview_')}
+
+
+def _read_delivery_member(session, delivery, member):
+    if session.get('delivery'):
+        return (delivery_directory(_output_dir, delivery) / 'files' / member).read_bytes()
+    with zipfile.ZipFile(_session_delivery_archive(session)) as package:
+        return package.read(member)
+
+
+@app.route('/api/download_session/<session_id>/<path:member>', methods=['GET'])
+def download_session_member(session_id, member):
+    session = _registry.load_registry().get('sessions', {}).get(session_id)
+    try:
+        delivery = _session_delivery(session) if session else None
+        if not delivery or member not in delivery['members']:
+            return jsonify({'success': False, 'error': '标准文件不存在'}), 404
+        content = _read_delivery_member(session, delivery, member)
+        return send_file(BytesIO(content), as_attachment=True, download_name=Path(member).name,
+                         mimetype='application/json')
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile):
+        return jsonify({'success': False, 'error': '标准文件暂时无法读取'}), 422
+
+
 @app.route('/api/download_word/<filename>', methods=['GET'])
 def download_word(filename):
     """将剧本 JSON 导出为 Word 文档并下载（只含对话和镜头描述）"""
     try:
-        output_dir = _output_dir
-        json_path = output_dir / filename
-        if not json_path.exists() or json_path.suffix != '.json':
+        output_dir = _output_dir.resolve()
+        json_path = _output_file(filename)
+        if json_path is None or json_path.suffix != '.json':
             return jsonify({'success': False, 'error': '剧本文件不存在'}), 404
 
         # 提取时间戳用于 docx 文件名和 session_id
         stem = json_path.stem  # e.g. script_1746400000
         ts = stem.split('_', 1)[-1] if '_' in stem else stem
         docx_filename = f"script_{ts}.docx"
-        docx_path = output_dir / docx_filename
+        docx_path = (output_dir / docx_filename).resolve()
+        if docx_path.parent != output_dir:
+            return jsonify({'success': False, 'error': '导出文件路径无效'}), 404
 
         if not docx_path.exists():
             with open(json_path, 'r', encoding='utf-8') as f:

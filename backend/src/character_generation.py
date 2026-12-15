@@ -73,7 +73,7 @@ def create_completion_with_fallback(client, primary_model, fallback_model, **kwa
     raise ValueError('未配置角色生成模型。')
 
 
-def parse_characters(text, count, required_names, forbidden_names, valid_models):
+def parse_characters(text, count, required_names, forbidden_names, valid_models, registered_models=None):
     cleaned = (text or '').strip()
     fenced = re.fullmatch(r'```(?:json)?\s*\n?(.*?)\n?```', cleaned, re.S | re.I)
     if fenced:
@@ -111,6 +111,11 @@ def parse_characters(text, count, required_names, forbidden_names, valid_models)
             if any(not isinstance(relationship.get(key, ''), str) for key in ('object', 'relationship')):
                 raise CharacterOutputError('人物关系字段类型不正确')
             record['important_relationships'].append({key: relationship.get(key, '').strip() for key in ('object', 'relationship')})
+        # The catalog owns known characters' model identities; model output may only
+        # choose freely for newly invented names.
+        registered_model = (registered_models or {}).get(name)
+        if registered_model:
+            record['gameobject_name'] = registered_model
         if valid_models and record['gameobject_name'] not in valid_models:
             raise CharacterOutputError('角色模型映射不在可用资源中')
         if not valid_models:
@@ -133,6 +138,8 @@ def generate_characters(loader, params, *, progress=None, checkpoint=None, clien
     models = json.loads((loader.resource_dir/'characters_resource.json').read_text(encoding='utf-8-sig'))
     available = [item for item in models if item.get('gameobject_name')]
     valid_models = {item['gameobject_name'] for item in available}
+    registered_models = {item['name'].strip(): item['gameobject_name'] for item in available
+                         if isinstance(item.get('name'), str) and item['name'].strip()}
     model_instruction = ('可用角色模型（gameobject_name 必须从中选取）：\n' + '\n'.join(
         f"- {item['gameobject_name']} | {item.get('name', '')} | {item.get('gender', '')} | {', '.join(item.get('traits') or [])}"
         for item in available)) if available else '模型资源库为空，gameobject_name 只填空字符串。'
@@ -195,10 +202,10 @@ def generate_characters(loader, params, *, progress=None, checkpoint=None, clien
                     if not content.strip() and reasoning.strip():
                         # Only a standalone complete JSON candidate is eligible;
                         # reasoning prose and partial fragments are never published.
-                        characters = parse_characters(reasoning,needed,required,forbidden,valid_models)
+                        characters = parse_characters(reasoning,needed,required,forbidden,valid_models,registered_models)
                         logger.info('cast_response recovered_complete_reasoning_json batch=%s',batch_number)
                     else:
-                        characters = parse_characters(content,needed,required,forbidden,valid_models)
+                        characters = parse_characters(content,needed,required,forbidden,valid_models,registered_models)
                     break
                 except CharacterOutputError as exc:
                     last_problem = str(exc)

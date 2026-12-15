@@ -29,7 +29,8 @@ def validate_request(params):
         if source:
             from . import registry
             record = registry.load_registry().get('sessions', {}).get(source)
-            if not record or record.get('status') != 'success' or not record.get('files', {}).get('position_bundle'):
+            bundle = registry.support_path(registry.REGISTRY_PATH.parent, record, 'position_bundle')
+            if not record or record.get('status') != 'success' or bundle is None:
                 raise ValueError('所选记录没有已完成的新版点位，请选择其他记录。')
     if stage != 'script' and not source:
         from .position_integration import check_request

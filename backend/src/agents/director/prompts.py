@@ -25,6 +25,7 @@ SYSTEM_PROMPT = """{char_info}{scene_info}
 - 画面明确以「区域内标志性物体」为主体时使用 `shot="object"`，`target` 必须逐字选择该场景 scene_markers 中的物体名称，`target_anchor="center"`，`shot_type` 只用 `物体中景` / `物体特写` / `插入镜头`。即使同一事件有对白，也允许镜头对准物体。
 - 没有明确物体主体的环境空镜才使用 `shot="scene"`。
 - 空镜使用 `speaker=""`、保留画面文字到 `content`、`actions=[]`，并填写正数 `duration`。
+- 有人物表演的无台词镜头使用 `speaker=""` 和正数 `duration`，照常保留人物动作和画面描述。
 - 移动事件使用 `move=[{character,destination}]`，不要给移动角色添加 `actions`；允许同时带 speaker/content 表示边走边说。
 - `story_ir.kind="move"` 是硬约束：必须在该 event_id 的同一事件输出非空 `move`。若 story_ir 同时有 speaker/content，就在该移动事件顶层逐字保留，不得拆镜头或只保留对白。
 - move 必须逐一覆盖 story_ir.move_characters；speaker 只是说话人，不代表移动角色。
@@ -100,6 +101,7 @@ DIRECT_SYSTEM_PROMPT = """{char_info}{scene_info}
 - 用户镜头明确拍摄「区域内标志性物体」时使用 `shot="object"`，`target` 必须逐字选择该场景 scene_markers 中的物体名称，`target_anchor="center"`，`shot_type` 只用 `物体中景` / `物体特写` / `插入镜头`；不得因为同镜头存在对白就改回人物镜头。
 - 没有明确物体主体的环境空镜才使用 `shot="scene"`。
 - 空镜使用 `speaker=""`、`actions=[]` 和正数 `duration`；用户给出的空镜画面保留在 `content`，不要重复到空 `shot_description`。
+- 有人物表演的无对白镜头按原文填写 `actions` 和时长，人物与动作描述要保留。
 - 移动写成 `move=[{character,destination}]`；移动角色不同时出现在 `actions`。
 - 同一镜头既有实际空间位移又有对白时，必须输出一个同时包含 `move` 与顶层 `speaker/content` 的事件；不得拆分，不得因为有对白而丢掉移动。
 - 不得输出 `event_index`、`current position`、`emotion`、`emotionStyle`、`confidence`、`reason`、`language_track`、`content_variants`。

@@ -41,6 +41,20 @@ class DirectorBatchedIRTests(unittest.TestCase):
         rows = _extract_fixed_dialogues('Theme: fire\n旁白：火光冲天。\n小王：快救人！', [])
         self.assertEqual([{'speaker':'小王', 'content':'快救人！'}], rows)
 
+    def test_labeled_storyboard_dialogue_is_protected_from_review(self):
+        from src.autogen_pipeline import _apply_review_changes, _extract_fixed_dialogues
+
+        original = '你这么多年感受是被压力，那我这每次送你回泉城的经济损失呢'
+        text = (f'镜头3（7–12秒，持续5秒）\n拍摄主体：捷风、贤者。\n'
+                f'人物动作：捷风比划手势。\n台词：捷风：“{original}”。\n镜头6\n台词：无。')
+        for names in (['捷风', '贤者', '霓虹'], []):
+            with self.subTest(names=names):
+                fixed = _extract_fixed_dialogues(text, names)
+                self.assertEqual([{'speaker': '捷风', 'content': original}], fixed)
+                script = [{'scene': [{'speaker': '捷风', 'content': original}]}]
+                change = {'act_index': 0, 'event_index': 0, 'content': original + '——再说一句'}
+                self.assertEqual((script, 0), _apply_review_changes(script, [change], fixed))
+
     def test_numbered_storyboard_is_frozen_into_bounded_event_batches(self):
         from src.autogen_pipeline import _event_batches, _event_manifest
 

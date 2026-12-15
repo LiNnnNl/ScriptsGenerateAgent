@@ -23,13 +23,13 @@ function resolveApiBaseUrl() {
         return 'http://localhost:5001';
     }
 
+    if (window.location.pathname === '/script' || window.location.pathname.startsWith('/script/')) {
+        return `${window.location.origin}/script`;
+    }
+
     const localHosts = new Set(['localhost', '127.0.0.1', '::1']);
     if (localHosts.has(window.location.hostname) && window.location.port !== '5001') {
         return 'http://localhost:5001';
-    }
-
-    if (window.location.pathname === '/script' || window.location.pathname.startsWith('/script/')) {
-        return `${window.location.origin}/script`;
     }
 
     return '';
@@ -99,6 +99,7 @@ const APP_STATE = {
         'ToonRobot',
         'chamber',
         'jett',
+        'neon',
         'sage',
     ]),
     localProject: null,    // 当前打开的本地 .scriptagent.json 项目

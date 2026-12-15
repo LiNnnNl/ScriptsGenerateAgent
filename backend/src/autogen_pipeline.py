@@ -69,8 +69,9 @@ from .script_style_skill import ScriptStyleSkill
 from .script_tone_skill import ScriptToneSkill
 from .json_generator import ScriptJSONGenerator, normalize_initial_position_states
 from .script_contract import normalize_script, validate_script, validate_bundle, normalize_camera_resources, validate_actors_profile
-from .position_metadata import attach_position_metadata, normalize_position_metadata
-from .scene_segments import is_empty_shot, protect_empty_shot, protect_empty_shots
+from .standard_delivery import STANDARD_FILES, build_standard_delivery, delivery_directory, write_standard_delivery
+from .action_fallback import repair_optional_actions
+from .scene_segments import acting_characters, is_empty_shot, is_silent_beat, protect_empty_shot, protect_empty_shots
 from .cinematography import run_cinematography_pipeline
 from .performance import run_performance_pipeline
 # 最大审查轮次（超限后强制进入验证阶段）
@@ -203,10 +204,11 @@ async def _enforce_contract(script, loader, bridge, scene_map, act_count,
                         _stabilize_generated_posture_timeline(act)
                     _stabilize_position_timeline(act, str(info.get('where') or '场景'))
         normalized, empty_warnings = normalize_script(candidate, loader)
+        action_warnings = repair_optional_actions(normalized, loader.actions)
         report = validate_script(normalized, loader, final=final, act_count=act_count,
                                  required_names=required_names, character_count=character_count)
         report['warnings'] = list({json.dumps(w, sort_keys=True, ensure_ascii=False): w
-                                   for w in empty_warnings + report['warnings']}.values())
+                                   for w in empty_warnings + action_warnings + report['warnings']}.values())
         if report['valid']:
             # Preserve only the camera/position intermediates needed by cinematography.
             for act, clean in zip(candidate, normalized):
@@ -1090,7 +1092,7 @@ _EVENT_COUNT_PATTERNS = (
 )
 _QUOTED_TEXT_RE = re.compile(r"“([^”\n]+)”|\"([^\"\n]+)\"")
 _INLINE_DIALOGUE_END_RE = re.compile(r"\s*(?:【|景别\s*[:：])")
-_SHOT_METADATA_RE = re.compile(r"\s*景别\s*[:：].*$", re.DOTALL)
+_SHOT_METADATA_RE = re.compile(r"(?m)景别[ \t]*[:：][^\n]*?(?=(?:人物动作|台词|对白)[ \t]*[:：]|$)")
 _NO_DIALOGUE_MARKER_RE = re.compile(r"\s*台词\s*[:：]\s*(?:—+|-+|无台词|无)\s*[。.]?")
 
 
@@ -1112,7 +1114,7 @@ _BRIEF_METADATA_LABELS = {
     '主题', '情节', '剧情', '氛围', '基调', '风格', '类型', '题材', '背景',
     '背景设定', '故事背景', '故事梗概', '梗概', '大纲', '要求', '限制', '约束',
     '场景', '地点', '时间', '人物', '角色', '角色设定', '角色数量', '人数',
-    '时长', '目标时长', '幕数', '镜头', '镜头数', '景别', '运镜', '音效',
+    '时长', '目标时长', '幕数', '镜头', '镜头数', '拍摄主体', '人物动作', '景别', '运镜', '音效',
     '环境音', '音乐', '台词', '对白', '对白语言', '语言', '情绪', '备注', '说明',
     'theme', 'plot', 'tone', 'mood', 'style', 'genre', 'setting', 'scene',
     'characters', 'duration', 'requirements', 'notes', 'background', 'language',
@@ -1126,6 +1128,16 @@ def _extract_fixed_dialogues(text: str, character_names: List[str]) -> List[dict
     rows, seen = [], set()
     for match in re.finditer(r'^[ \t]*([^:：\n]{1,80}?)[ \t]*[:：][ \t]*([^\n]+)$', text or '', re.MULTILINE):
         speaker, content = (part.strip() for part in match.groups())
+        if speaker in {'台词', '对白'}:
+            labeled = re.fullmatch(r'([^:：]{1,80})[:：]\s*(.+)', content)
+            if not labeled:
+                continue
+            speaker, content = (part.strip() for part in labeled.groups())
+            quote = _QUOTED_TEXT_RE.match(content)
+            if quote and content[quote.end():].strip() in {'', '。', '.'}:
+                content = next(part for part in quote.groups() if part is not None)
+            elif not names:
+                continue
         row = {'speaker': speaker, 'content': content}
         _canonicalize_character_references(row, names)
         if names:
@@ -1221,6 +1233,45 @@ def _storyboard_event_rows(text: str, act_count: int) -> Optional[List[List[str]
         balanced.append(rows[start:start + count])
         start += count
     return balanced
+
+
+def _restore_authored_silent_shots(script, rows_by_act):
+    """Restore explicit no-dialogue storyboards before the camera and resource gates."""
+    for act, rows in zip(script, rows_by_act or []):
+        events = act['scene']
+        if len(events) != len(rows):
+            continue
+        for beat, row in zip(events, rows):
+            if beat.get('move') or not re.search(r'(?m)^\s*(?:台词|对白)\s*[:：]\s*(?:无台词|无对白|无|[-—]+)[。. \t]*$', row):
+                continue
+            action = re.search(r'(?m)^\s*(?:人物动作|画面)\s*[:：][ \t]*([^\n]+)', row)
+            if not action:
+                continue
+            description = action.group(1).strip()
+            beat.update(speaker='', content=description, shot_description=description)
+            for field in ('language_track', 'content_variants'):
+                beat.pop(field, None)
+            seconds = re.search(r'持续\s*(\d+(?:\.\d+)?)\s*秒', row.splitlines()[0])
+            if seconds and 0 < float(seconds.group(1)) < float('inf'):
+                beat['duration'] = float(seconds.group(1))
+            cast = act['scene information'].get('who', [])
+            on_screen = acting_characters({'content': row, 'shot_description': description}, cast)
+            if not on_screen:
+                beat['content'] = f'空镜：{description}'
+                beat['actions'] = []
+                protect_empty_shot(beat, ensure_camera=True)
+                continue
+            beat['shot'] = 'character'
+            beat.pop('camera', None)
+            actions = beat['actions'] if isinstance(beat.get('actions'), list) else []
+            beat['actions'] = actions
+            known = {entry.get('character') for entry in actions if isinstance(entry, dict)}
+            clauses = re.split(r'(?<=[，。！？；,;!?])', description)
+            for name in on_screen:
+                if name in known:
+                    continue
+                detail = ''.join(clause for clause in clauses if clause.lstrip().startswith(name)).strip()
+                actions.append({'character': name, 'action': '', 'motion_detail': detail or description})
 
 
 def _event_manifest(
@@ -2217,7 +2268,7 @@ def _normalize_direct_scene(scene_obj: Dict, fallback_names: List[str], scene_na
         ):
             beat.pop(ir_field, None)
         has_move = "move" in beat
-        empty_shot = is_empty_shot(beat)
+        empty_shot = is_empty_shot(beat, who)
         if has_move and isinstance(beat.get("move"), dict):
             beat["move"] = [beat["move"]]
         if has_move and not beat.get('speaker'):
@@ -2236,6 +2287,9 @@ def _normalize_direct_scene(scene_obj: Dict, fallback_names: List[str], scene_na
 
         if not beat.get("shot"):
             beat["shot"] = "scene" if has_move or empty_shot else "character"
+        elif is_silent_beat(beat) and not empty_shot:
+            beat['shot'] = 'character'
+            beat.pop('camera', None)
         if empty_shot:
             protect_empty_shot(beat, ensure_camera=True)
         if not beat.get("shot_blend"):
@@ -2306,40 +2360,6 @@ def _complete_script_descriptions(script):
                 notes = [f"{action.get('character', '')}：{action['action']}" for action in event.get('actions', []) if action.get('action')]
             event['shot_description'] = '；'.join(dict.fromkeys(notes)) or '无对白画面'
     return result
-
-
-def _extract_position_files(final_json: list, scene_id: str):
-    """
-    从剧本直接提取位置规划和位置详情（无需 LLM）。
-    用于在摄影流水线未开启时也能提供可下载的位置文件。
-    """
-    char_pos: dict = {}  # position_id -> character (first-seen wins)
-    position_metadata: dict = {}
-    for scene_obj in (final_json or []):
-        position_metadata.update(normalize_position_metadata(scene_obj))
-        for entry in scene_obj.get("initial position", []):
-            pos, char = entry.get("position", ""), entry.get("character", "")
-            if pos and pos not in char_pos:
-                char_pos[pos] = char
-        for beat in scene_obj.get("scene", []):
-            for entry in beat.get("current position", []):
-                pos, char = entry.get("position", ""), entry.get("character", "")
-                if pos and pos not in char_pos:
-                    char_pos[pos] = char
-            for move in beat.get("move", []):
-                pos, char = move.get("destination", ""), move.get("character", "")
-                if pos and pos not in char_pos:
-                    char_pos[pos] = char
-
-    singles = [{"position_id": p, "character": c, "region": "", "lookat": ""}
-               for p, c in char_pos.items() if p]
-    plan = {"where": scene_id, "groups": [], "singles": singles}
-    detail_signals = [{"position_id": p, "character": c, "region": "", "lookat": ""}
-                      for p, c in char_pos.items() if p]
-    detail = {"where": scene_id, "groups": [], "singles": detail_signals}
-    attach_position_metadata(plan, position_metadata)
-    attach_position_metadata(detail, position_metadata)
-    return plan, detail
 
 
 # ── 直接模式：解析用户提供的剧本 ──────────────────────────────────
@@ -2429,6 +2449,35 @@ def _try_parse_json_scenes(text: str) -> Optional[List[Dict]]:
     return None
 
 
+def _labeled_direct_scenes(acts: List[List[str]], character_names: List[str]) -> Optional[List[Dict]]:
+    """Build a fallback for numbered shots with a single labeled dialogue beat."""
+    if not acts or any(not rows for rows in acts):
+        return None
+    scenes: List[Dict] = []
+    for rows in acts:
+        events: List[Dict] = []
+        for row in rows:
+            fields = re.findall(r'(?m)^\s*(拍摄主体|人物动作|画面|台词|对白)[ \t]*[:：][ \t]*([^\n]+)', row)
+            dialogues = [value.strip() for label, value in fields if label in {'台词', '对白'}]
+            visual = [(label, value.strip()) for label, value in fields if label not in {'台词', '对白'}]
+            if len(dialogues) != 1 or not visual or len(_QUOTED_TEXT_RE.findall(dialogues[0])) > 1:
+                return None
+            description = '\n'.join(f'{label}：{value}' for label, value in visual)
+            if re.fullmatch(r'(?:无台词|无对白|无|[-—]+)[。.]?', dialogues[0]):
+                dialogue = {'speaker': '', 'content': description}
+            else:
+                matches = _extract_fixed_dialogues(f'台词：{dialogues[0]}', character_names)
+                if len(matches) != 1:
+                    return None
+                dialogue = matches[0]
+            subject = next((f'{label}：{value}' for label, value in visual if label == '拍摄主体'), description)
+            actions = [{'character': name, 'action': '', 'motion_detail': description}
+                       for name in acting_characters({'shot_description': subject}, character_names)]
+            events.append({**dialogue, 'shot_description': description, 'actions': actions})
+        scenes.append({'scene': events})
+    return scenes
+
+
 def _direct_batch_rows(text: str, act_count: int) -> Optional[List[List[str]]]:
     """Split only formats whose event boundaries are explicit and lossless."""
     groups: List[List[str]] = []
@@ -2470,6 +2519,12 @@ def _direct_batch_matches_source(events: Any, records: List[dict]) -> bool:
     for event, record in zip(events, records):
         if not isinstance(event, dict) or event.get("source_event_id") != record["source_event_id"]:
             return False
+        expected = record.get('expected_dialogue')
+        if expected is not None:
+            speaker = expected['speaker']
+            if (event.get('speaker') or '') != speaker or (speaker and event.get('content') != expected['content']):
+                return False
+            continue
         source = _NUMBERED_SHOT_RE.sub("", record["raw"], count=1).strip()
         match = _DLG_LINE_RE.match(source)
         if match and match.group(1).strip().lower() not in _NARRATION_LABELS:
@@ -2480,7 +2535,11 @@ def _direct_batch_matches_source(events: Any, records: List[dict]) -> bool:
     return True
 
 
-async def _run_direct_text_batches(act_rows: List[List[str]], bridge, director_factory) -> Optional[List[Dict]]:
+async def _run_direct_text_batches(
+    act_rows: List[List[str]], bridge, director_factory, *, labeled_scenes: Optional[List[Dict]] = None,
+) -> Optional[List[Dict]]:
+    if sum(map(len, act_rows)) > _DIRECTOR_MAX_EVENTS_TOTAL:
+        return None
     scenes: List[Dict] = []
     for act_index, rows in enumerate(act_rows):
         merged = None
@@ -2492,6 +2551,12 @@ async def _run_direct_text_batches(act_rows: List[List[str]], bridge, director_f
             }
             for offset, raw in enumerate(rows)
         ]
+        if labeled_scenes is not None:
+            for record, event in zip(all_records, labeled_scenes[act_index]['scene']):
+                dialogue = {'speaker': event['speaker']}
+                if event['speaker']:
+                    dialogue['content'] = event['content']
+                record['expected_dialogue'] = dialogue
         if any(len(record["source_text"]) > _DIRECTOR_MAX_SOURCE_EVENT_CHARS for record in all_records):
             return None
         batches = _event_batches(all_records)
@@ -2499,8 +2564,10 @@ async def _run_direct_text_batches(act_rows: List[List[str]], bridge, director_f
             prompt = (
                 "只结构化下面这一批原始事件。每条输入恰好对应一个输出事件，逐字保留对白和顺序；"
                 "每个事件额外返回 source_event_id。输出数组只能包含一个 scene_obj。\n"
+                + ('括号中的时长和拍摄主体、景别、人物动作是镜头描述。严格使用 expected_dialogue 中的角色和对白。\n'
+                   if labeled_scenes is not None else '')
                 + json.dumps(
-                    [{"source_event_id": item["source_event_id"], "raw": item["raw"]} for item in records],
+                    [{key: value for key, value in item.items() if key != 'source_text'} for item in records],
                     ensure_ascii=False,
                     separators=(',', ':'),
                 )
@@ -2539,7 +2606,7 @@ async def _build_direct_draft(
 ) -> List[Dict]:
     """直接模式：把用户剧本转成 draft_script（场景数组），并补齐 scene information / initial position。
 
-    解析优先级：规范 JSON（不调 LLM）→ DirectorAgent 结构化（含站位/Position N）→ 本地规则解析（兜底）。
+    规范 JSON 直接读取。带编号的分镜按镜头分批结构化，模型失败时保留原分镜。
     返回结构与 DirectorAgent 产出一致，可直接喂给后续的验证 / 输出 / 摄影阶段。
     """
     text = (creative_idea or "").strip()
@@ -2548,10 +2615,24 @@ async def _build_direct_draft(
         f'📄 [直接模式] 收到用户剧本 {len(text)} 个字符，开始解析'
     )
 
+    default_names = [c.name for c in characters]
     scenes = _try_parse_json_scenes(text)
     if scenes is not None:
         _emit_stage_log(bridge, 'info', 'direct', 'json',
                         f'🧩 [直接模式] 检测到 JSON 输入，解析到 {len(scenes)} 个场景，跳过导演结构化')
+    elif (shot_rows := _storyboard_event_rows(text, act_count)) and (labeled := _labeled_direct_scenes(shot_rows, default_names)):
+        _emit_stage_log(bridge, 'info', 'direct', 'batching', '📦 [直接模式] 已按编号锁定每个镜头和原对白')
+        if director_factory:
+            try:
+                scenes = await _run_direct_text_batches(shot_rows, bridge, director_factory, labeled_scenes=labeled)
+            except Exception as exc:
+                if not is_quota_error(exc):
+                    raise
+                logger.warning('[Direct] 模型额度受限，使用已编号分镜：%s', type(exc).__name__)
+        if not scenes:
+            scenes = labeled
+            _emit_stage_log(bridge, 'warning', 'direct', 'batch_fallback',
+                            '⚠️ [直接模式] 导演未返回可用分镜，已按镜头编号和原对白结构化')
     elif text and director_factory and (act_rows := _direct_batch_rows(text, act_count)):
         _emit_stage_log(
             bridge, 'info', 'direct', 'batching',
@@ -2591,7 +2672,6 @@ async def _build_direct_draft(
                         '⚠️ [直接模式] 未解析到有效剧本内容，将输出空场景')
         scenes = [{"scene": []}]
 
-    default_names = [c.name for c in characters]
     what_snippet = (creative_idea[:60] + ("…" if len(creative_idea) > 60 else "")) if creative_idea else scene.name
 
     normalized: List[Dict] = []
@@ -3171,6 +3251,8 @@ async def run_autogen_pipeline(
 
     # ── 阶段四 前半：技术约束验证 + Python 自动修复（基于真实点位 ID）──
     _emit_stage_log(bridge, 'info', 'validation', 'start', '🔧 [技术验证期] 开始技术约束验证...')
+    authored_rows = _storyboard_event_rows(creative_idea, len(draft_script))
+    _restore_authored_silent_shots(draft_script, authored_rows)
     bridge.put_event({'type':'checkpoint', 'stage':'reviewed_draft', 'data':draft_script})
 
     validation_result = None
@@ -3182,6 +3264,7 @@ async def run_autogen_pipeline(
         required_character_count or len(characters) or 2,
         preserve_story=direct_mode,
     )
+    authoring_warnings = validation_result.get('warnings', [])
     if generation_stage == 'script':
         draft_script = _complete_script_descriptions(draft_script)
 
@@ -3190,7 +3273,9 @@ async def run_autogen_pipeline(
     _running_loop = _asyncio.get_running_loop()
     timestamp = time.time_ns()
     output_root = OUTPUT_ROOT
-    output_dir = output_root / '.pending' / str(timestamp)
+    pending = output_root / '.pending' / str(timestamp)
+    full = generation_stage == 'full'
+    output_dir = pending / 'support' if full else pending
     output_dir.mkdir(parents=True, exist_ok=True)
 
     _emit_stage_log(bridge, 'info', 'output', 'start', '💾 [输出阶段] 正在生成最终 JSON 并保存文件...')
@@ -3206,8 +3291,8 @@ async def run_autogen_pipeline(
 
     final_json = generator.generate_final_json(draft_script, plot_summary, act_scene_ids=act_scene_ids)
 
-    filename = f"script_{timestamp}.json"
-    filepath = output_dir / filename
+    filename = STANDARD_FILES['script'] if full else f'script_{timestamp}.json'
+    filepath = output_dir / ('editorial.json' if full else filename)
 
     script_title = await _generate_script_title(final_json, bridge)
 
@@ -3227,6 +3312,7 @@ async def run_autogen_pipeline(
         total_chars = 0
         total_lines = 0
         empty_shot_secs = 0.0
+        silent_shot_secs = 0.0
         for scene in script_json:
             for line in scene.get('scene', []):
                 speaker = line.get('speaker', '') or ''
@@ -3236,34 +3322,25 @@ async def run_autogen_pipeline(
                     total_chars += len(content)
                 elif is_empty_shot(line):
                     empty_shot_secs += _parse_duration_secs(line.get('duration', '5s'))
+                elif is_silent_beat(line):
+                    silent_shot_secs += _parse_duration_secs(line.get('duration', '5s'))
         # 按每字5字符/秒估算，附加场景/动作描述用时
         dialogue_secs = total_chars / 5
         # 场景切换、动作描述额外时间（按行数*3秒估算）
         scene_secs = total_lines * 3
-        estimated_secs = dialogue_secs + scene_secs + empty_shot_secs
+        estimated_secs = dialogue_secs + scene_secs + empty_shot_secs + silent_shot_secs
         return {
             'estimated_duration_seconds': round(estimated_secs),
             'dialogue_lines': total_lines,
             'dialogue_chars': total_chars,
             'empty_shot_seconds': round(empty_shot_secs),
+            'silent_shot_seconds': round(silent_shot_secs),
         }
 
     duration_info = _calc_duration(final_json)
 
-    # ── 阶段五前：从剧本直接提取位置文件（兜底，始终生成） ──
-    camera_script_filename = None
     native_scenes = None
     native_files = {}
-    position_plan_filename = None
-    position_detail_filename = None
-    if generation_stage == 'full':
-        position_plan_filename = f"position_plan_{timestamp}.json"
-        position_detail_filename = f"position_detail_{timestamp}.json"
-        _base_plan, _base_detail = _extract_position_files(final_json, scene.id)
-        with open(output_dir / position_plan_filename, 'w', encoding='utf-8') as _pf:
-            json.dump(_base_plan, _pf, ensure_ascii=False, indent=2)
-        with open(output_dir / position_detail_filename, 'w', encoding='utf-8') as _pdf:
-            json.dump(_base_detail, _pdf, ensure_ascii=False, indent=2)
 
     # ── 阶段五：摄影指导后处理（默认启用） ──
     for cine_attempt in (range(3) if generation_stage == 'full' else ()):
@@ -3284,15 +3361,13 @@ async def run_autogen_pipeline(
                 act_scene_map if multi_scene else None,
                 _emit_cinematography_progress,
                 position_source_context,
+                False,  # The full workflow publishes the four standardized JSON files.
             )
             if cine_result.get("ok"):
                 draft_script = cine_result["enriched_script"]
                 protect_empty_shots(draft_script, ensure_camera=True)
-                camera_script_filename = cine_result.get("camera_script_filename")
-                position_plan_filename = cine_result.get("position_plan_filename")
-                position_detail_filename = cine_result.get("position_detail_filename")
                 native_scenes = cine_result.get('native_scenes')
-                # Per-act position files from this run are authoritative; never read shared stale stage files.
+                # Use only the position and camera data from this attempt.
                 checked, _ = normalize_script(draft_script, resource_loader)
                 final_check = validate_script(checked, resource_loader, act_count=act_count,
                     required_names=[c.name for c in characters], character_count=required_character_count or len(characters) or 2)
@@ -3315,12 +3390,14 @@ async def run_autogen_pipeline(
             logger.exception("[Cinematography] 阶段五异常")
             raise ValueError(f'摄影规划未通过，未发布最终文件：{_cine_exc}') from _cine_exc
 
+    position_mode = position_integration.mode_for_scenes(native_scenes) if native_scenes is not None else 'legacy'
+
     # ── 阶段六：动作与表情专项选择 ──
     if generation_stage == 'full':
-        _emit_stage_log(bridge, 'info', 'performance', 'start',
-                        ('📦 [表演设计期] 使用已批准的新版原生交付，不追加动作/表情调用'
-                         if native_scenes is not None
-                         else '🎭 [表演设计期] 动作与表情智能体开始逐镜头选择资源...'))
+        performance_message = {'legacy': '🎭 [表演设计期] 动作与表情智能体开始逐镜头选择资源...',
+                               'native-v2': '📦 [表演设计期] 使用发布前已校验的表演资源',
+                               'ground-preview': '📦 [表演设计期] 剧本使用已选的兼容动作，地面点位仅供预览'}
+        _emit_stage_log(bridge, 'info', 'performance', 'start', performance_message[position_mode])
 
         def _emit_performance_progress(level: str, phase: str, message: str) -> None:
             _emit_stage_log(bridge, level, 'performance', phase, message)
@@ -3337,14 +3414,17 @@ async def run_autogen_pipeline(
             raise ValueError(f'动作与表情选择失败，未发布最终文件：{performance_result.get("error")}')
         draft_script = performance_result["enriched_script"]
         _emit_stage_log(bridge, 'success', 'performance', 'result',
-                        ('📦 [表演设计期] 新版正式四文件已批准，保留原生表演，不追加改写动作/表情'
+                        ('📦 [表演设计期] 保留走位阶段所用的剧本表演'
                          if performance_result.get('skipped') == 'native_release_immutable'
                          else '✅ [表演设计期] 动作与表情已按镜头完成选择'))
 
     final_json, empty_warnings = normalize_script(draft_script, resource_loader)
+    final_action_warnings = repair_optional_actions(final_json, resource_loader.actions)
     validation_result = validate_script(final_json, resource_loader, act_count=act_count,
         required_names=[c.name for c in characters], character_count=required_character_count or len(characters) or 2)
-    validation_result['warnings'].extend(empty_warnings)
+    validation_result['warnings'].extend(authoring_warnings + empty_warnings + final_action_warnings)
+    if generation_stage == 'full':
+        validation_result['warnings'].extend(performance_result.get('warnings', []))
     if not validation_result['valid']:
         prefix = '表演设计后剧本校验失败：' if generation_stage == 'full' else '剧本校验失败：'
         raise ValueError(prefix + json.dumps(validation_result['errors'], ensure_ascii=False))
@@ -3442,23 +3522,16 @@ async def run_autogen_pipeline(
                 "background": bio.get('background') or f"AI自由创作角色：{name}"
             })
 
-    actors_profile_filename = f"actors_profile_{timestamp}.json"
-    actors_filepath = output_dir / actors_profile_filename
-    with open(actors_filepath, 'w', encoding='utf-8') as f:
-        _json.dump(actors_profile, f, ensure_ascii=False, indent=2)
-
-    def read_output(name):
-        return json.loads((output_dir / name).read_text(encoding='utf-8'))
-    camera_document = None
-    if generation_stage == 'full':
-        camera_document = read_output(camera_script_filename)
+    actors_profile_filename = STANDARD_FILES['actors_profile'] if full else f'actors_profile_{timestamp}.json'
+    if full:
+        camera_document = cine_result['camera_script']
         if native_scenes is None:
             camera_document = normalize_camera_resources(camera_document, final_json, resource_loader)
-        (output_dir / camera_script_filename).write_text(json.dumps(camera_document, ensure_ascii=False, indent=2), encoding='utf-8')
         bundle_report = validate_bundle(final_json, camera_document, actors_profile,
-            resource_loader, read_output(position_plan_filename), read_output(position_detail_filename), native_scenes=native_scenes)
+            resource_loader, cine_result.get('position_plan'), cine_result.get('position_detail'), native_scenes=native_scenes)
     else:
         bundle_report = {'errors': validate_actors_profile(final_json, actors_profile, resource_loader), 'warnings': []}
+        position_integration.save(output_dir / actors_profile_filename, actors_profile)
     validation_result['errors'].extend(bundle_report['errors'])
     validation_result['warnings'].extend(bundle_report['warnings'])
     validation_result['valid'] = not validation_result['errors']
@@ -3467,13 +3540,13 @@ async def run_autogen_pipeline(
     (output_dir / report_filename).write_text(json.dumps(validation_result, ensure_ascii=False, indent=2), encoding='utf-8')
     if not validation_result['valid']:
         raise ValueError('最终产物交叉校验失败：' + json.dumps(validation_result['errors'], ensure_ascii=False))
+    editorial_script = final_json
     if native_scenes is not None:
         native_files = position_integration.publish_artifacts(output_dir, timestamp, native_scenes, camera_document)
-        # The download is the native script. Legacy slots were editorial input,
-        # and must never be presented as the new executable placement authority.
+        # Retain the approved input for later native planning and verify its references.
         final_json = [item['documents']['script.json'][0] for item in native_scenes]
         position_integration.save(filepath, final_json)
-        validation_result['position_mode'] = 'native-v2'
+        validation_result['position_mode'] = position_mode
         validation_result['can_execute'] = all(item['final']['capabilities'].get('can_execute') for item in native_scenes)
         for index, item in enumerate(native_scenes):
             validation_result['warnings'].extend(position_integration.audit_authored_distances(item))
@@ -3482,11 +3555,30 @@ async def run_autogen_pipeline(
                     'message': '部分身体朝向来自推断或默认策略，需结合剧情复核。'})
             validation_result['warnings'].extend({'path': f'$[{index}]', 'code': issue['code'], 'message': issue['message']}
                 for issue in item['final'].get('open_issues', []))
+    delivery = None
+    support_files = None
+    if full:
+        try:
+            documents = build_standard_delivery(
+                editorial_script, camera_document, actors_profile, run_id=timestamp,
+                camera_sizes=resource_loader.camera_list, native_scenes=native_scenes,
+                legacy_details=cine_result.get('position_detail'),
+                legacy_coordinates=cine_result.get('position_coordinates'),
+                authored_rows=authored_rows,
+            )
+            delivery = write_standard_delivery(pending, timestamp, documents)
+        except (ValueError, KeyError, TypeError, IndexError, OSError) as export_error:
+            logger.exception('标准四文件导出失败')
+            raise ValueError(f'四文件交付校验失败：{export_error}') from export_error
         position_integration.save(output_dir/report_filename, validation_result)
-    # Only validated artifacts are made downloadable and registered as successful.
-    for name in (filename, camera_script_filename, actors_profile_filename,
-                 position_plan_filename, position_detail_filename, report_filename, *native_files.values()):
-        if name:
+        destination = delivery_directory(output_root, delivery)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(pending, destination)
+        files = STANDARD_FILES.copy()
+        support_files = {'script': filepath.name, 'validation': report_filename, **native_files}
+    else:
+        files = {'script': filename, 'actors_profile': actors_profile_filename, 'validation': report_filename}
+        for name in files.values():
             os.replace(output_dir / name, output_root / name)
 
     _emit_stage_log(bridge, 'success', 'output', 'actors_profile', f'✅ 已生成角色档案：{len(actors_profile)} 位演员')
@@ -3496,37 +3588,28 @@ async def run_autogen_pipeline(
     session_scene_id = ",".join(sc.id for sc in scene_pool_objs)
     _registry.register_session(
         ts=session_id,
-        files={
-            "script": filename,
-            "camera_script": camera_script_filename,
-            "actors_profile": actors_profile_filename,
-            "position_plan": position_plan_filename,
-            "position_detail": position_detail_filename,
-            "validation": report_filename,
-            **native_files,
-        },
+        files=files,
         scene_id=session_scene_id,
         act_count=act_count,
         label=script_title,
         form_data=_registry.snapshot_form_data(request_params),
+        delivery=delivery,
+        support_files=support_files,
     )
 
-    logger.info("Pipeline 完成 | 剧本=%s 角色档案=%s 位置规划=%s 位置详情=%s",
-                filename, actors_profile_filename,
-                position_plan_filename or "（未生成）", position_detail_filename or "（未生成）")
+    logger.info('Pipeline 完成 | session=%s files=%s', session_id, files)
     bridge.put_event({
         'type': 'success',
         'generation_stage': generation_stage,
         'filename': filename,
-        'camera_script_filename': camera_script_filename,
+        'camera_script_filename': files.get('camera_script'),
         'actors_profile_filename': actors_profile_filename,
-        'position_plan_filename': position_plan_filename,
-        'position_detail_filename': position_detail_filename,
         'session_id': session_id,
-        'validation_filename': report_filename,
+        **({'delivery': delivery, 'standard_bundle_filename': delivery['archive']} if delivery else {
+            'validation_filename': report_filename, 'position_plan_filename': None, 'position_detail_filename': None,
+        }),
         'title': script_title,
-        'position_mode': 'native-v2' if native_scenes is not None else 'legacy',
-        'position_files': native_files,
+        'position_mode': position_mode,
         'estimated_duration': duration_info,
         'warnings': validation_result.get('warnings', []) if validation_result else []
     })
