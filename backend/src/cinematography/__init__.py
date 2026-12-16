@@ -11,7 +11,8 @@ from pathlib import Path
 from .client import LLMJsonClient
 from .camera import CameraPlanningStage, ShotPlanningStage
 from .positioning import CinematographyPositionStage
-from ..scene_segments import is_empty_shot, protect_empty_shot, protect_empty_shots
+from .positioning.grounding import load_scene_grid
+from ..scene_segments import acting_characters, is_empty_shot, is_silent_beat, protect_empty_shot, protect_empty_shots
 
 # Lazy import to avoid circular dependency — schema lives outside this package
 def _get_camera_validators():
@@ -42,7 +43,7 @@ _SHOT_BLEND_MAP = {
 # Public API
 # ─────────────────────────────────────────────��
 
-def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timestamp, act_scene_map=None, progress_callback=None, source_context=None):
+def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timestamp, act_scene_map=None, progress_callback=None, source_context=None, write_outputs=True):
     """
     Synchronous three-stage cinematography post-processing pipeline.
     Designed to run inside asyncio.get_event_loop().run_in_executor().
@@ -65,7 +66,7 @@ def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timesta
         from .. import position_integration
         if position_integration.enabled():
             return position_integration.run_cinematography(
-                script, scene, resource_dir, output_dir, timestamp, act_scene_map, progress_callback, source_context)
+                script, scene, resource_dir, output_dir, timestamp, act_scene_map, progress_callback, source_context, write_outputs)
         resource_dir = Path(resource_dir)
         output_dir = Path(output_dir)
 
@@ -85,6 +86,11 @@ def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timesta
 
         # Base scene_info built from resource (where = scene.name placeholder)
         base_scene_info = get_scene_info_json(scene, resource_dir)
+        ground_grids = {}
+        for act_index, _ in enumerate(script if isinstance(script, list) else [script]):
+            act_scene = (act_scene_map or {}).get(act_index) or scene
+            if act_scene.id not in ground_grids:
+                ground_grids[act_scene.id] = load_scene_grid(act_scene.id, resource_dir, position_integration.settings())
         # 多场景：按 scene.id 缓存各场景的 scene_info，避免逐幕重复读盘
         _scene_info_cache = {}
 
@@ -165,6 +171,7 @@ def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timesta
                     llm_client=client,
                     stage_output_dir=stage_output_dir,
                     progress_callback=progress_callback,
+                    scene_grid=ground_grids[(per_act_scene or scene).id],
                 )
                 stage2_result = stage2.run()
                 position_plan_json = stage2_result.get("position_plan")
@@ -289,26 +296,22 @@ def run_cinematography_pipeline(script, scene, resource_dir, output_dir, timesta
         except Exception as val_exc:
             raise ValueError(f'镜头校验失败: {val_exc}') from val_exc
 
-        camera_script_filename = f"camera_script_{timestamp}.json"
-        with open(output_dir / camera_script_filename, "w", encoding="utf-8") as f:
-            json.dump(camera_script, f, ensure_ascii=False, indent=2)
-
-        # Always save position_plan and position_detail as standalone downloadable files
-        position_plan_filename = f"position_plan_{timestamp}.json"
-        position_detail_filename = f"position_detail_{timestamp}.json"
-        with open(output_dir / position_plan_filename, "w", encoding="utf-8") as f:
-            json.dump(all_position_plans[0] if len(all_position_plans) == 1 else {"scenes": all_position_plans}, f, ensure_ascii=False, indent=2)
-        with open(output_dir / position_detail_filename, "w", encoding="utf-8") as f:
-            json.dump(all_position_details[0] if len(all_position_details) == 1 else {"scenes": all_position_details}, f, ensure_ascii=False, indent=2)
-
-        return {
+        result = {
             "ok": True,
             "enriched_script": enriched_script,
             "filename": inter_path.name,
-            "camera_script_filename": camera_script_filename,
-            "position_plan_filename": position_plan_filename,
-            "position_detail_filename": position_detail_filename,
+            "camera_script": camera_script,
+            "position_plan": all_position_plans[0] if len(all_position_plans) == 1 else {"scenes": all_position_plans},
+            "position_detail": all_position_details[0] if len(all_position_details) == 1 else {"scenes": all_position_details},
+            "position_coordinates": [result["position_coordinates"] for result in stage2_all],
         }
+        if write_outputs:
+            for key in ('camera_script', 'position_plan', 'position_detail'):
+                name = f'{key}_{timestamp}.json'
+                with (output_dir / name).open('w', encoding='utf-8') as stream:
+                    json.dump(result[key], stream, ensure_ascii=False, indent=2)
+                result[f'{key}_filename'] = name
+        return result
 
     except Exception as e:
         logger.exception("[Cinematography] pipeline exception")
@@ -496,6 +499,9 @@ def _build_camera_script(enriched_script, camera_lib):
                 if moves and isinstance(moves, list):
                     target = moves[0].get("character", "")
             if shot == "character" and not target:
+                active = {entry.get('character') for entry in beat.get('current position', [])}
+                target = next((name for name in acting_characters(beat) if name in active), '')
+            if shot == "character" and not target:
                 for pos_entry in beat.get("current position", []):
                     if isinstance(pos_entry, dict) and pos_entry.get("character"):
                         target = pos_entry.get("character", "")
@@ -527,6 +533,8 @@ def _build_camera_script(enriched_script, camera_lib):
             }
             if shot == "character":
                 event.update(target=target, target_position=target_position, shot_type=shot_type)
+                if is_silent_beat(beat) and 'duration' in beat:
+                    event['duration'] = beat['duration']
             elif shot == "object":
                 event.update(target=target, target_anchor=beat.get("target_anchor") or "center", shot_type=shot_type)
                 if 'duration' in beat:

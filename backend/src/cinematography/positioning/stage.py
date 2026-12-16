@@ -23,10 +23,13 @@ position_detail_json – {where, groups: [{position_id, group_id, region, charac
 import copy
 import json
 import logging
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .coordinate_skill import CoordinateSkill
+from .grounding import NavMeshGrounding
+from .facing import resolve_legacy_facing
 from .detail_converter import PositionDetailConverter
 from .rules import cinematography_position_grouping_prompt, cinematography_position_planning_prompt
 from ...position_metadata import attach_position_metadata, normalize_position_metadata
@@ -51,6 +54,7 @@ class CinematographyPositionStage:
         llm_client,
         stage_output_dir,
         progress_callback=None,
+        scene_grid=None,
     ):
         self.script_json = script_json
         self.scene_info_json = scene_info_json
@@ -59,6 +63,7 @@ class CinematographyPositionStage:
         self.stage_output_dir = Path(stage_output_dir)
         self.stage_output_dir.mkdir(parents=True, exist_ok=True)
         self.progress_callback = progress_callback
+        self.scene_grid = scene_grid
 
         self.grouping_result: Optional[Dict] = None
         self.planning_result: Optional[Dict] = None
@@ -75,7 +80,14 @@ class CinematographyPositionStage:
         shot_descriptions = self._collect_shot_descriptions()
 
         # Substage 1: grouping (with character assignments)
-        self.grouping_result = self._run_grouping(where, position_ids, char_map, shot_descriptions)
+        fallback_plan = None
+        try:
+            self.grouping_result = self._run_grouping(where, position_ids, char_map, shot_descriptions)
+        except ValueError as exc:
+            self.grouping_result = self._fallback_grouping(position_ids, char_map)
+            fallback_plan = self._fallback_planning(where, self.grouping_result)
+            logger.warning("[Stage2][grouping] using scene anchors for preview: %s", exc)
+            self._emit_progress("warning", "position_anchor_preview", "站位模型未返回可用方案，已用现有场景锚点生成预览。点位待验收。")
         self._save(GROUPING_FILENAME, self.grouping_result)
         self._emit_progress("success", "position_grouping", self._format_grouping_summary(where, self.grouping_result))
         logger.info("[Stage2][grouping] groups=%d singles=%d",
@@ -83,7 +95,7 @@ class CinematographyPositionStage:
                     len(self.grouping_result.get("singles", [])))
 
         # Substage 2: planning (region/neartarget/lookat)
-        self.planning_result = self._run_planning(where, self.grouping_result)
+        self.planning_result = fallback_plan if fallback_plan is not None else self._run_planning(where, self.grouping_result)
         position_metadata = normalize_position_metadata(self.script_json)
         attach_position_metadata(self.planning_result, position_metadata)
         self._save(PLANNING_FILENAME, self.planning_result)
@@ -196,6 +208,9 @@ class CinematographyPositionStage:
                 if not errors:
                     return result
                 error = "; ".join(errors)
+            except RuntimeError as exc:
+                # The shared client has already used its retry budget at this point.
+                raise ValueError(f"站位分组未取得模型方案：{exc}") from exc
             except Exception as exc:
                 error = str(exc)
             user_payload["correction_required"] = error + "；请重新输出完整分组，每个输入位置恰好出现一次。"
@@ -250,26 +265,11 @@ class CinematographyPositionStage:
         raise ValueError("站位规划校验失败：" + error_msg)
 
     def _run_coordinates(self, planning: Dict) -> Dict:
-        """Substage 3: call CoordinateSkill to compute x/y/z (stored separately)."""
+        """Resolve preferences to exact exported NavMesh XYZ before camera planning."""
         skill = CoordinateSkill()
-        positions: Dict[str, Dict[str, float]] = {}
+        grounding = NavMeshGrounding(self.scene_grid)
+        positions: Dict[str, Dict[str, Any]] = {}
         occupied = set()
-
-        def add_unique(coords: Dict[str, Dict[str, float]], layout: str) -> None:
-            spacing = skill._get_layout_spacing(layout, self.layout_lib_json)
-            for position_id, original in coords.items():
-                coordinate = dict(original)
-                base_x = coordinate["x"]
-                step = 0
-                key = (coordinate["x"], coordinate["y"], coordinate["z"])
-                while key in occupied:
-                    step += 1
-                    direction = 1 if step % 2 else -1
-                    distance = ((step + 1) // 2) * spacing
-                    coordinate["x"] = round(base_x + direction * distance, 4)
-                    key = (coordinate["x"], coordinate["y"], coordinate["z"])
-                occupied.add(key)
-                positions[position_id] = coordinate
 
         for group in planning.get("groups", []):
             region = group.get("region", "")
@@ -284,8 +284,10 @@ class CinematographyPositionStage:
                 layout_lib=self.layout_lib_json,
                 scene_info=self.scene_info_json,
                 group_positions=pos_ids,
+                grounding=grounding,
+                occupied=occupied,
             )
-            add_unique(coords, layout)
+            positions.update(coords)
 
         for single in planning.get("singles", []):
             pos_id = single.get("position_id", "")
@@ -299,13 +301,18 @@ class CinematographyPositionStage:
                 layout_lib=self.layout_lib_json,
                 scene_info=self.scene_info_json,
                 group_positions=[pos_id],
+                grounding=grounding,
+                occupied=occupied,
             )
-            add_unique(coords, "single")
+            positions.update(coords)
 
-        return {
+        result = {
             "where": planning.get("where", ""),
+            "placement_mode": "navmesh_ground",
             "positions": positions,
         }
+        resolve_legacy_facing(result, planning, self.scene_info_json, self.script_json)
+        return result
 
     # ──────────────────────────────────────────────
     # Fallbacks
@@ -322,28 +329,37 @@ class CinematographyPositionStage:
         }
 
     def _fallback_planning(self, where: str, grouping: Dict) -> Dict:
-        """Assign everything to the first available region/anchor."""
-        first_region = ""
-        first_anchor = ""
-        first_layout = "two_person"
+        """Assign compatibility previews to existing anchors with finite coordinates."""
+        groups = grouping.get("groups", [])
+        singles = grouping.get("singles", [])
+        if not groups and not singles:
+            return {"where": where, "groups": [], "singles": []}
+        anchors = []
         for region in self.scene_info_json.get("regions", []):
-            first_region = region.get("name", "")
-            anchors = region.get("anchors", [])
-            if anchors:
-                first_anchor = anchors[0].get("name", "")
-            break
+            for anchor in region.get("anchors", []):
+                point = anchor.get("position") or {}
+                values = [point.get(axis) for axis in ("x", "y", "z")]
+                if region.get("name") and anchor.get("name") and all(type(value) in (int, float) and math.isfinite(value) for value in values):
+                    anchors.append((region["name"], anchor["name"]))
+        if not anchors:
+            raise ValueError(f"场景「{where}」缺少可用锚点，无法生成点位预览。")
 
         planned_groups = [
-            {**g, "region": first_region, "layout": first_layout,
+            {**group, "region": anchors[index % len(anchors)][0], "layout": group.get("layout") or "two_person",
              "lookat": {"mode": "center"}}
-            for g in grouping.get("groups", [])
+            for index, group in enumerate(groups)
         ]
-        planned_singles = [
-            {**s, "region": first_region, "neartarget": first_anchor,
-             "layout": first_layout, "lookat": "center"}
-            for s in grouping.get("singles", [])
-        ]
-        return {"where": where, "groups": planned_groups, "singles": planned_singles}
+        planned_singles = []
+        for index, single in enumerate(singles, start=len(groups)):
+            region, anchor = anchors[index % len(anchors)]
+            planned = {**single, "region": region, "neartarget": anchor, "lookat": "center"}
+            planned.pop("layout", None)
+            planned_singles.append(planned)
+        result = {"where": where, "groups": planned_groups, "singles": planned_singles}
+        errors = validate_position_plan(result)["errors"]
+        if errors:
+            raise ValueError("锚点预览未通过校验：" + format_position_plan_errors(errors))
+        return result
 
     # ──────────────────────────────────────────────
     # Helpers

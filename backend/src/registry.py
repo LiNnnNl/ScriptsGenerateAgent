@@ -53,6 +53,8 @@ def register_session(
     form_data: dict | None = None,
     status: str = "success",
     error: str = "",
+    delivery: dict | None = None,
+    support_files: dict | None = None,
 ) -> None:
     with _LOCK:
         data = load_registry()
@@ -67,8 +69,23 @@ def register_session(
             "form_data": form_data if form_data is not None else previous.get("form_data"),
             "status": status,
             "error": error,
+            **({"delivery": delivery, "support_files": support_files or {}} if delivery else {}),
         }
         save_registry(data)
+
+
+def support_path(root, session, key):
+    """Resolve retained editor and planning inputs for both publication formats."""
+    if not session:
+        return None
+    delivery = session.get('delivery')
+    name = (session.get('support_files' if delivery else 'files') or {}).get(key)
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        return None
+    if delivery:
+        from .standard_delivery import delivery_directory
+        root = delivery_directory(root, delivery) / 'support'
+    return Path(root) / name
 
 
 def update_session_status(session_id: str, status: str, error: str = "") -> bool:

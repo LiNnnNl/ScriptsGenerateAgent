@@ -145,6 +145,13 @@ const API = {
         return await response.json();
     },
 
+    async getSessionScript(sessionId, planning = false) {
+        const query = planning ? '?source=planning' : '';
+        const url = `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.SCRIPT_CONTENT}/session/${encodeURIComponent(sessionId)}${query}`;
+        const response = await fetch(url);
+        return await response.json();
+    },
+
     // 下载文件
     downloadFile(filename) {
         window.location.href = `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.DOWNLOAD}/${filename}`;
@@ -157,7 +164,12 @@ const API = {
 
     // 打包下载当前会话所有输出文件
     downloadSessionZip(sessionId) {
-        window.location.href = `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.DOWNLOAD_SESSION}/${sessionId}`;
+        window.location.href = `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.DOWNLOAD_SESSION}/${encodeURIComponent(sessionId)}`;
+    },
+
+    sessionFileUrl(sessionId, name) {
+        const path = name.split('/').map(encodeURIComponent).join('/');
+        return `${API_CONFIG.BASE_URL}${API_CONFIG.ENDPOINTS.DOWNLOAD_SESSION}/${encodeURIComponent(sessionId)}/${path}`;
     },
 
     // 获取 position_plan（供剧本编辑器做 Position N → 锚点名映射）

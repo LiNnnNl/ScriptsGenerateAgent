@@ -67,6 +67,12 @@ class NativePositionTests(unittest.TestCase):
                       'max_calls': 64, 'max_total_tokens': 5000000, 'max_run_seconds': 3600,
                       'max_turns': 32, 'distance_policy': {'approx_tolerance_m': 0.3}}
             root = Path(temp) / 'jobs/test/run'
+            from test_navmesh_grounding import grid
+            scene_grid = grid(((0, 0, 0), (1, 0, 0)))
+            position.save(Path(temp) / 'MinNan_scene_grid.json', scene_grid)
+            documents = bundle()
+            for index, placement in enumerate(documents['spatial_solution.json']['placements']):
+                placement.update(cell_id=f'R001_{index}', region_id='R001')
             def finish(**kwargs):
                 position.save(root / 'final_result.json', {})
                 return 2  # A published bundle waiting for Unity is a valid delivery.
@@ -74,7 +80,7 @@ class NativePositionTests(unittest.TestCase):
                  patch.object(position, 'scene_directory', return_value=Path(temp)), \
                  patch.object(position.subprocess, 'Popen') as process, \
                  patch.object(position.subprocess, 'run') as verify, \
-                 patch.object(position, 'verify_delivery', return_value=({}, bundle())):
+                 patch.object(position, 'verify_delivery', return_value=({}, documents)):
                 process.return_value.pid = 123
                 process.return_value.wait.side_effect = finish
                 verify.return_value.returncode = 0

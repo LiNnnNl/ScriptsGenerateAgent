@@ -47,7 +47,7 @@ function updateGenerationStage() {
     APP_STATE.generationStage = stage;
     const downstream = ['positions','camera'].includes(stage);
     const hints = {
-        full:'从创作灵感或已有剧本生成完整结果。',
+        full:'开拍后生成主剧本、空间解、镜头脚本和演员档案四份 JSON。',
         script:'生成剧本 JSON 与角色档案；之后可使用该剧本单独生成点位或镜头。',
         positions:'粘贴或导入已有剧本，生成站位、坐标和注视 JSON，不运行镜头规划。JSON 按原幕数处理。',
         camera:'输入已有剧本生成镜头 JSON；有点位记录时可直接复用，没有则先补齐所需点位。'
@@ -58,6 +58,7 @@ function updateGenerationStage() {
     document.querySelector('#castGenerateBtn').parentElement.hidden = downstream;
     document.getElementById('castPreviewPanel').hidden = downstream;
     document.getElementById('generateBtn').hidden = downstream;
+    document.querySelector('#generateBtn .btn-text').textContent = stage === 'full' ? '开拍！' : GENERATION_STAGE_LABELS[stage];
     document.getElementById('directorWordBtn').hidden = stage !== 'full';
     document.querySelector('#step3 .step-title').textContent = downstream ? '输入已有剧本' : '创作灵感 / 已有剧本';
     document.querySelector('#directGenerateBtn .btn-text').textContent = downstream ? GENERATION_STAGE_LABELS[stage] : '直接生成';
@@ -71,7 +72,7 @@ function refreshStageSources() {
     const previous = select.value;
     select.replaceChildren(new Option('从输入剧本开始，先补齐所需点位',''));
     for (const record of APP_STATE.historySessions || []) {
-        if (record.status === 'success' && record.files?.position_bundle) {
+        if (record.status === 'success' && record.position_reusable) {
             select.add(new Option(`${record.label || '未命名'} · ${record.created_at || record.session_id}`,record.session_id));
         }
     }
@@ -87,11 +88,11 @@ async function useHistoryForStage(sessionId, stage) {
             record = (APP_STATE.historySessions || []).find(item => item.session_id === sessionId);
         }
         if (!record?.files?.script) throw Error('请先生成或打开剧本。');
-        const result = await API.getScriptContent(record.files.script);
+        const result = await API.getSessionScript(record.session_id, true);
         if (!result.success) throw Error(result.error || '剧本加载失败');
         document.getElementById('generationStage').value = stage;
         document.getElementById('creativeIdea').value = JSON.stringify(result.data,null,2);
-        document.getElementById('cameraSourceSession').value = stage === 'camera' && record.files.position_bundle ? sessionId : '';
+        document.getElementById('cameraSourceSession').value = stage === 'camera' && record.position_reusable ? sessionId : '';
         const ids = String(record.scene_id || '').split(',');
         APP_STATE.scenePool = ids.filter(id => APP_STATE.scenes.some(scene => scene.id === id));
         APP_STATE.selectedScene = APP_STATE.scenePool[0] || null;
@@ -439,6 +440,23 @@ function handleStreamData(data) {
             loadHistory();
             return;
         }
+        if (data.delivery) {
+            showStandardResult(data);
+            UI.addLog('success', '✅ 开拍完成，四份 JSON 已生成。');
+            for (const warning of data.warnings || []) {
+                UI.addLog('warning', warning.message || warning.code);
+            }
+            loadHistory();
+            return;
+        }
+        if (data.standard_bundle_filename) {
+            loadHistory().then(() => {
+                const record = (APP_STATE.historySessions || []).find(item => item.session_id === data.session_id);
+                if (record?.delivery) showStandardResult({ ...data, delivery: record.delivery });
+                else UI.showGenerationError('未找到这次任务的四文件交付包。');
+            });
+            return;
+        }
         const needsReview = (data.warnings || []).some(warning => warning.code === 'AUTHORED_DISTANCE_MISMATCH');
         const stageLabel = GENERATION_STAGE_LABELS[data.generation_stage || 'full'];
         UI.addLog(needsReview ? 'warning' : 'success', needsReview ? '剧本与走位已生成，但距离要求有偏差，请查看检查报告。' : `✅ ${stageLabel}完成！`);
@@ -447,7 +465,7 @@ function handleStreamData(data) {
             APP_STATE.currentSessionId = data.session_id || null;
             APP_STATE.currentScriptTitle = data.title || null;
             if (data.title) UI.addLog('success', `🎬 片名：《${data.title}》`);
-            UI.showSuccess(data.filename, null, null, [], null, null, null, null, data.title);
+            UI.showSuccess({ filename: data.filename, title: data.title });
             UI.showVersionLabelSection(false);
             loadScriptEditor(data.filename);
             loadHistory();
@@ -471,8 +489,9 @@ function handleStreamData(data) {
         if (data.camera_script_filename) {
             UI.addLog('success', `🎥 镜头脚本: ${data.camera_script_filename}`);
         }
-        UI.showSuccess(data.filename, data.actors_profile_filename, data.position_filename, [], data.position_plan_filename, data.position_detail_filename, data.camera_script_filename, data.estimated_duration, data.title);
-        document.querySelector('#resultPanel .result-title').textContent = `${stageLabel}完成！`;
+        UI.showSuccess(data);
+        document.querySelector('#resultPanel .result-title').textContent = data.position_mode === 'ground-preview'
+            ? `${stageLabel}完成，点位待验收` : `${stageLabel}完成！`;
         UI.showPositionDelivery(data.position_files || {}, data.position_mode, data.warnings || []);
         for (const warning of data.warnings || []) {
             UI.addLog('warning', warning.code === 'unity_pending'
@@ -488,6 +507,24 @@ function handleStreamData(data) {
     }
 }
 
+function showStandardResult(data) {
+    APP_STATE.currentSessionId = data.session_id;
+    APP_STATE.currentScriptTitle = data.title || null;
+    UI.showSuccess(data);
+    document.querySelector('#resultPanel .result-title').textContent = data.delivery.preview ? '开拍完成，点位待验收' : '开拍完成！';
+    UI.showPositionDelivery({}, null);
+    UI.showVersionLabelSection(true);
+    loadScriptEditor(null, data.session_id);
+}
+
+function openHistoryDelivery(sessionId) {
+    const record = (APP_STATE.historySessions || []).find(item => item.session_id === sessionId);
+    if (!record?.delivery) return;
+    if (APP_STATE.historyPanelOpen) toggleHistoryPanel();
+    showStandardResult({ session_id: sessionId, title: record.label, delivery: record.delivery });
+    document.getElementById('resultPanel').scrollIntoView({ behavior: 'smooth' });
+}
+
 // 设置事件监听
 function setupEventListeners() {
     document.getElementById('generationStage').addEventListener('change', updateGenerationStage);
@@ -496,6 +533,9 @@ function setupEventListeners() {
         checkFormComplete();
     });
     document.getElementById('useCurrentScriptBtn').addEventListener('click', () => {
+        if (APP_STATE.currentDelivery && APP_STATE.currentSessionId) {
+            return useHistoryForStage(APP_STATE.currentSessionId, APP_STATE.generationStage);
+        }
         if (!Array.isArray(APP_STATE.currentScriptData) || !APP_STATE.currentScriptData.length) {
             UI.showError('请先打开本地剧本或从生成记录中加载剧本。'); return;
         }
@@ -912,7 +952,7 @@ async function saveVersionLabel() {
 }
 
 // 加载剧本内容到可读编辑器
-async function loadScriptEditor(filename) {
+async function loadScriptEditor(filename, deliverySessionId = null) {
     const panel = document.getElementById('scriptEditorPanel');
     const viewer = document.getElementById('scriptViewer');
 
@@ -920,12 +960,12 @@ async function loadScriptEditor(filename) {
     viewer.innerHTML = '<p style="padding:20px;color:rgba(224,224,224,0.5)">加载中…</p>';
 
     try {
-        const result = await API.getScriptContent(filename);
+        const result = deliverySessionId ? await API.getSessionScript(deliverySessionId) : await API.getScriptContent(filename);
         if (result.success) {
-            APP_STATE.currentScriptFilename = filename;
+            APP_STATE.currentScriptFilename = deliverySessionId ? 'script.json' : filename;
 
             // 同时加载 position_plan，构建 Position N → 锚点名 映射
-            if (APP_STATE.currentSessionId) {
+            if (APP_STATE.currentSessionId && !deliverySessionId) {
                 try {
                     const pp = await API.getPositionPlan(APP_STATE.currentSessionId);
                     if (pp.success) {
@@ -941,28 +981,31 @@ async function loadScriptEditor(filename) {
             }
 
             const native = result.data.some(act => (act.scene || []).some(event => event.blocking_state_id));
-            APP_STATE.nativePositionScript = native;
-            if (native) {
+            APP_STATE.nativePositionScript = native || !!deliverySessionId;
+            panel.querySelector('.script-editor-title').textContent = APP_STATE.nativePositionScript ? '剧本预览' : '✏️ 剧本编辑器';
+            if (APP_STATE.nativePositionScript) {
                 APP_STATE.currentScriptData = result.data;
                 viewer.replaceChildren();
-                const note = document.createElement('p');
-                note.textContent = '新版剧本已绑定走位和注视计划。修改剧情后请重新生成；完整交付请下载走位交付包。';
-                viewer.appendChild(note);
                 for (const act of result.data) {
                     for (const event of act.scene || []) {
                         const row = document.createElement('p');
-                        row.textContent = `${event.speaker || '场景'}：${event.content || ''}　[${event.blocking_state_id}]`;
+                        const content = typeof event.content === 'string' ? event.content : event.content?.[event.language_track];
+                        row.textContent = `${event.speaker || '画面'}：${content || event.shot_description || ''}`;
                         viewer.appendChild(row);
                     }
                 }
-                const download = document.createElement('button');
-                download.textContent = '下载已验证剧本';
-                download.onclick = () => API.downloadFile(filename);
-                viewer.appendChild(download);
+                if (!deliverySessionId) {
+                    const download = document.createElement('button');
+                    download.textContent = '下载已验证剧本';
+                    download.onclick = () => API.downloadFile(filename);
+                    viewer.appendChild(download);
+                }
             } else {
                 UI.renderScriptViewer(result.data);
             }
-            document.getElementById('downloadScriptEditedBtn').disabled = native;
+            const edited = document.getElementById('downloadScriptEditedBtn');
+            edited.disabled = APP_STATE.nativePositionScript;
+            edited.style.display = deliverySessionId ? 'none' : '';
         } else {
             viewer.innerHTML = `<p style="padding:20px;color:#f44336">加载失败：${result.error}</p>`;
         }
@@ -995,6 +1038,7 @@ function buildPositionMap(plan) {
 // 从历史记录加载剧本
 async function loadHistoryScript(filename) {
     toggleHistoryPanel();
+    APP_STATE.currentDelivery = null;
     await loadScriptEditor(filename);
     APP_STATE.currentFilename = filename;
     const panel = document.getElementById('scriptEditorPanel');

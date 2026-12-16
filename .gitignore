@@ -67,6 +67,9 @@ CHANGELOG.md
 # Project runtime artifacts
 backend/outputs/
 
+# Private Unity ScenePackages installed for local generation
+/backend/resources/scene_exports/*/
+
 # Common temporary files
 *.tmp
 *.temp

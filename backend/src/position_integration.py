@@ -16,6 +16,10 @@ import subprocess
 import time
 import zipfile
 
+from .position_preview import build_ground_preview, missing_pose_support, required_poses
+from .cinematography.positioning.grounding import NavMeshGrounding
+from .scene_segments import is_empty_shot, is_silent_beat
+
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'position_agent.json'
 FILES = ('script.json', 'blocking_plan.json', 'spatial_solution.json', 'attention_plan.json')
 
@@ -190,7 +194,7 @@ def narrative_input(scene, script_id, authored_context=''):
 
 
 def validate_motion_continuity(native, editorial):
-    states, placements = validate_native_documents(native['documents'])
+    states, placements = position_state(native)
     def positions(state_id):
         return {a['character']: placements[a['placement_id']]['position'] if a['presence'] == 'present' else None
                 for a in states[state_id]['actors']}
@@ -247,7 +251,7 @@ def audit_authored_distances(native):
     who = scene['scene information']['who']
     if len(who) != 2:
         return []
-    states, placements = validate_native_documents(native['documents'])
+    states, placements = position_state(native)
     digits = dict(zip('零一二三四五六七八九', range(10)))
     digits['两'] = 2
     pattern = re.compile(r'(?:相隔|相距)\s*(约|大约)?\s*([0-9]+(?:\.[0-9]+)?|[零一二两三四五六七八九十]+)\s*米(半)?')
@@ -401,12 +405,18 @@ def validate_native_documents(documents, source=None):
     return states, placements
 
 
+class PositionNotReady(ValueError):
+    def __init__(self, final, job_id):
+        self.issues = final.get('open_issues', [])
+        issues = '; '.join(str(i.get('message', i.get('code'))) for i in self.issues)
+        super().__init__(f'新版站位尚未通过交付检查（{final.get("status")}）：{issues[:1500]}。任务 {job_id} 已保留，可继续诊断。')
+
+
 def verify_delivery(root, source=None):
     root = Path(root).resolve()
     final = read(root / 'final_result.json')
     if not final.get('delivery', {}).get('available') or not final.get('capabilities', {}).get('can_validate_in_unity'):
-        issues = '; '.join(str(i.get('message', i.get('code'))) for i in final.get('open_issues', []))
-        raise ValueError(f'新版站位尚未通过交付检查（{final.get("status")}）：{issues[:1500]}。任务 {root.parent.name} 已保留，可继续诊断。')
+        raise PositionNotReady(final, root.parent.name)
     documents = {}
     for name in FILES:
         reference = final['delivery']['files'][name]
@@ -421,6 +431,8 @@ def verify_delivery(root, source=None):
 
 def run_position(source, scene_id, job_id, progress=None):
     config = settings()
+    scene_path = scene_directory(scene_id)
+    grounding = NavMeshGrounding(read(next(scene_path.glob('*_scene_grid.json'))))
     home = Path(config['home'])
     folder = home / 'jobs' / job_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -432,7 +444,7 @@ def run_position(source, scene_id, job_id, progress=None):
     root = folder / 'run'
     if not (root / 'final_result.json').exists():
         command = [str(home / 'venv/bin/python'), '-m', 'agent_runner', 'run', '--out', str(root),
-                   '--script', str(source_path), '--scene', str(scene_directory(scene_id)),
+                   '--script', str(source_path), '--scene', str(scene_path),
                    '--env-file', str(home / config['env_file']), '--setting-policy', 'strict',
                    '--model', config['model'],
                    '--max-calls', str(config['max_calls']), '--max-total-tokens', str(config['max_total_tokens']),
@@ -458,6 +470,7 @@ def run_position(source, scene_id, job_id, progress=None):
     if not (root / 'final_result.json').exists():
         raise ValueError(f'站位任务 {job_id} 未生成结果，请检查该任务日志。')
     final, documents = verify_delivery(root, source)
+    grounding.validate_placements(documents['spatial_solution.json'])
     command = [str(home / 'venv/bin/python'), '-m', 'agent_runner', 'verify-release', '--out', str(root)]
     checked = subprocess.run(command, cwd=home / config['release'], capture_output=True, text=True, timeout=90)
     if checked.returncode:
@@ -465,9 +478,45 @@ def run_position(source, scene_id, job_id, progress=None):
     return {'root': str(root), 'final': final, 'documents': documents, 'source': source}
 
 
+def run_position_for_draft(source, draft, scene_id, job_id, progress=None, authored_context=''):
+    poses = required_poses(draft, authored_context)
+    if not poses:
+        return run_position(source, scene_id, job_id, progress)
+    grid = read(next(scene_directory(scene_id).glob('*_scene_grid.json')))
+    missing = missing_pose_support(grid, poses)
+    if not missing:
+        try:
+            return run_position(source, scene_id, job_id, progress)
+        except PositionNotReady as error:
+            # A registered pose resource may still be unavailable at the requested location.
+            messages = ' '.join(str(issue.get('message', '')) for issue in error.issues)
+            unavailable = re.search(r'Sit needs real sittable anchor|(?:缺少|缺失|未找到|无可用)[^。；]{0,20}(?:可坐|坐具|折叠椅|坐姿支撑)', messages, re.I)
+            if 'sit' not in poses or not unavailable:
+                raise
+            missing = {'sit'}
+    preview = build_ground_preview(source, draft, grid, missing)
+    if progress:
+        progress('warning', 'position_preview', preview['final']['open_issues'][0]['message'])
+    return preview
+
+
+def mode_for_scenes(scenes):
+    return 'ground-preview' if any(item.get('preview_only') for item in scenes) else 'native-v2'
+
+
+def position_state(native, *, verify_source=False):
+    """Use ground preview references for camera/layout only, never for approved delivery."""
+    docs = native['documents']
+    if not native.get('preview_only'):
+        return validate_native_documents(docs, native.get('source') if verify_source else None)
+    states = {row['blocking_state_id']: row for row in docs['blocking_plan.json']['blocking_states']}
+    placements = {row['placement_id']: row for row in docs['spatial_solution.json']['placements']}
+    return states, placements
+
+
 def camera_view(native, scene_info):
     docs = native['documents']
-    states, placements = validate_native_documents(docs)
+    states, placements = position_state(native)
     view = copy.deepcopy(docs['script.json'][0])
     regions = {r['id']: r['name'] for r in read(next(scene_directory(view['scene information']['where']).glob('*_scene_grid.json')))['regions']}
     singles = [{'position_id': p['placement_id'], 'character': p['character'], 'region': regions[p['region_id']],
@@ -492,7 +541,12 @@ def plan_camera_scene(native, camera_lib, client, stages, progress_callback=None
             for key in ('shot', 'target', 'target_anchor', 'camera', 'shot_type', 'shot_blend', 'Follow'):
                 if key in previous:
                     event[key] = previous[key]
-        if not event.get('speaker'):
+        if is_empty_shot(event):
+            event.setdefault('shot', 'scene')
+        elif is_silent_beat(event):
+            event['shot'] = 'character'
+            event.pop('camera', None)
+        elif not event.get('speaker'):
             event.setdefault('shot', 'scene')
     stage = CameraPlanningStage(script_json=view, scene_info_json=info, camera_lib_json=camera_lib,
         position_plan_json=context, position_detail_json=None, llm_client=client,
@@ -511,7 +565,7 @@ def plan_camera_scene(native, camera_lib, client, stages, progress_callback=None
     return planned
 
 
-def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_scene_map=None, progress_callback=None, source_context=None):
+def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_scene_map=None, progress_callback=None, source_context=None, write_outputs=True):
     from .cinematography import _build_camera_script, _normalise_shot_blend, _normalise_shot_contract
     from .cinematography.client import LLMJsonClient
     from .cinematography.shot_planning_stage import ShotPlanningStage
@@ -534,11 +588,13 @@ def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_s
             draft = draft[0]
         draft['scene information']['where'] = scene_id
         normalized = normalize_script([draft])[0][0]
-        source = narrative_input(normalized, f'S{timestamp}_A{index + 1:03d}', (source_context or {}).get(index, ''))
+        authored_context = (source_context or {}).get(index, '')
+        source = narrative_input(normalized, f'S{timestamp}_A{index + 1:03d}', authored_context)
         job_id = f'script-{timestamp}-act-{index + 1}'
         if progress_callback:
             progress_callback('info', 'position_start', f'📍 第 {index + 1} 幕：开始新版走位、身体朝向与注视规划。')
-        native = run_position(source, scene_id, job_id, progress_callback)
+        native = run_position_for_draft(source, normalized, scene_id, job_id, progress_callback,
+                                        authored_context if len(script) == 1 else '')
         native['editorial'] = copy.deepcopy(draft)
         validate_motion_continuity(native, draft)
         planned = plan_camera_scene(native, camera_lib, client, stages, progress_callback, draft)
@@ -549,14 +605,16 @@ def run_cinematography(script, scene, resource_dir, output_dir, timestamp, act_s
     report = validate_camera_script(camera)
     if not report['valid']:
         raise ValueError('新版镜头格式校验失败：' + json.dumps(report['errors'], ensure_ascii=False))
+    result = {'ok': True, 'enriched_script': enriched, 'camera_script': camera, 'native_scenes': native_scenes}
+    if not write_outputs:
+        return result
     filename = f'camera_script_{timestamp}.json'
     save(output_dir / filename, camera)
     plan_name, detail_name = f'blocking_plan_{timestamp}.json', f'spatial_solution_{timestamp}.json'
     for name, key in ((plan_name, 'blocking_plan.json'), (detail_name, 'spatial_solution.json')):
         rows = [item['documents'][key] for item in native_scenes]
         save(output_dir/name, rows[0] if len(rows) == 1 else {'schema_version': 'position-scenes.1', 'scenes': rows})
-    return {'ok': True, 'enriched_script': enriched, 'camera_script_filename': filename,
-            'position_plan_filename': plan_name, 'position_detail_filename': detail_name, 'native_scenes': native_scenes}
+    return {**result, 'camera_script_filename': filename, 'position_plan_filename': plan_name, 'position_detail_filename': detail_name}
 
 
 def validate_camera_targets(camera, native_scenes):
@@ -566,7 +624,7 @@ def validate_camera_targets(camera, native_scenes):
     for index, (camera_scene, native) in enumerate(zip(camera['scenes'], native_scenes)):
         if 'editorial' in native:
             validate_motion_continuity(native, native['editorial'])
-        states, _ = validate_native_documents(native['documents'], native['source'])
+        states, _ = position_state(native, verify_source=True)
         scene = native['documents']['script.json'][0]
         targets = {m['name'] for r in exported_scene_info(scene['scene information']['where'])['regions'] for m in r['scene_markers']}
         if len(camera_scene['events']) != len(scene['scene']):
@@ -592,6 +650,13 @@ def publish_artifacts(output_dir, timestamp, native_scenes, camera=None):
     camera_errors = validate_camera_targets(camera, native_scenes) if camera is not None else []
     if camera_errors:
         raise ValueError('镜头与新版交付引用校验失败：' + json.dumps(camera_errors, ensure_ascii=False))
+    if mode_for_scenes(native_scenes) == 'ground-preview':
+        report = {'schema_version': 'script-position-report.1', 'position_mode': 'ground-preview', 'can_execute': False,
+                  'scenes': [{'act_index': index, 'status': item['final']['status'],
+                              'capabilities': item['final']['capabilities'], 'open_issues': item['final'].get('open_issues', [])}
+                             for index, item in enumerate(native_scenes)]}
+        save(output_dir / names['position_report'], report)
+        return {'position_report': names['position_report']}
     with zipfile.ZipFile(output_dir/names['position_bundle'], 'w', zipfile.ZIP_DEFLATED) as archive:
         for index, native in enumerate(native_scenes):
             root = Path(native['root'])

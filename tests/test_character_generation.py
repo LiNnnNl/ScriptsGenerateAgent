@@ -74,6 +74,16 @@ class CharacterParseTests(unittest.TestCase):
         rows=cast.parse_characters(json.dumps([character('甲','invented')]),1,[],set(),set())
         self.assertEqual('',rows[0]['gameobject_name'])
 
+    def test_registered_character_uses_its_own_model_even_if_another_valid_model_was_returned(self):
+        raw=json.dumps([character('霓虹','TR_service')])
+        rows=cast.parse_characters(raw,1,['霓虹'],set(),{'neon','TR_service'}, {'霓虹':'neon'})
+        self.assertEqual('neon',rows[0]['gameobject_name'])
+
+    def test_registered_models_do_not_override_invented_character_names(self):
+        rows=cast.parse_characters(json.dumps([character('新角色','TR_service')]),1,[],set(),
+                                   {'neon','TR_service'}, {'霓虹':'neon'})
+        self.assertEqual('TR_service',rows[0]['gameobject_name'])
+
 
 class CharacterServiceTests(unittest.TestCase):
     def setUp(self):
@@ -115,6 +125,17 @@ class CharacterServiceTests(unittest.TestCase):
         client=FakeClient([response(self.rows('甲'),finish='length'),response(self.rows('甲'))])
         rows,_=cast.generate_characters(self.loader,self.params,client=client)
         self.assertEqual(1,len(rows));self.assertEqual(2,len(client.requests))
+
+    def test_generated_neon_always_binds_registered_model_for_content_and_reasoning_json(self):
+        self.params.update(scene_id='LotusTown',character_count=1,partial_characters=[{'name':'霓虹'}])
+        wrong=character('霓虹',self.model)
+        for reasoning in (False,True):
+            with self.subTest(reasoning=reasoning):
+                reply=response(content='',reasoning=json.dumps({'characters':[wrong]})) if reasoning else response([wrong])
+                client=FakeClient([reply])
+                rows,_=cast.generate_characters(self.loader,self.params,client=client)
+                self.assertEqual('neon',rows[0]['gameobject_name'])
+                self.assertEqual(1,len(client.requests))
 
     def test_only_standalone_complete_reasoning_json_can_be_recovered(self):
         self.params.update(character_count=1,partial_characters=[{'name':'甲'}])

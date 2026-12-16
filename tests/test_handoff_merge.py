@@ -1,5 +1,4 @@
 import copy
-import json
 import os
 from pathlib import Path
 import sys
@@ -22,12 +21,12 @@ class HandoffMergeTests(unittest.TestCase):
                                     'MODEL': 'test-model'}, clear=True):
             client = LLMJsonClient()
         response = MagicMock()
-        response.__enter__.return_value.read.return_value = json.dumps({
+        response.json.return_value = {
             'choices': [{'finish_reason': 'stop', 'message': {'content': '{"ok": true}'}}]
-        }).encode()
-        with patch('src.llm_json_client.urllib.request.urlopen', return_value=response) as request:
+        }
+        with patch('src.llm_json_client.httpx.Client.post', return_value=response) as request:
             self.assertEqual({'ok': True}, client.complete_json('system', {}))
-        return json.loads(request.call_args.args[0].data)
+        return request.call_args.kwargs['json']
 
     def test_shared_glm_client_keeps_required_thinking_parameters(self):
         self.assertIs(LegacyClient, LLMJsonClient)
@@ -54,6 +53,19 @@ class HandoffMergeTests(unittest.TestCase):
         client.assert_not_called()
         action.assert_not_called()
         expression.assert_not_called()
+
+    def test_legacy_preview_keeps_script_when_performance_models_are_unavailable(self):
+        script = [{'scene': [{'content': '原对白', 'actions': [{'action': 'Standing Normal'}]}]}]
+        with patch.object(performance, 'LLMJsonClient'), \
+                patch.object(performance, 'ActionSelectionStage') as action, \
+                patch.object(performance, 'ExpressionSelectionStage') as expression:
+            action.return_value.run.side_effect = RuntimeError('429 SetLimitExceeded')
+            expression.return_value.run.side_effect = RuntimeError('429 SetLimitExceeded')
+            result = performance.run_performance_pipeline(script, object())
+        self.assertTrue(result['ok'])
+        self.assertEqual(script, result['enriched_script'])
+        self.assertEqual({'ACTION_SERVICE_UNAVAILABLE', 'EXPRESSION_SERVICE_UNAVAILABLE'},
+                         {item['code'] for item in result['warnings']})
 
     def test_legacy_performance_still_runs_both_stages(self):
         with patch.object(performance, 'LLMJsonClient'), patch.object(performance, 'ActionSelectionStage') as action, patch.object(performance, 'ExpressionSelectionStage') as expression:

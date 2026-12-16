@@ -1,6 +1,9 @@
+import asyncio
 import unittest
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,6 +12,7 @@ if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
 from src.autogen_pipeline import (
+    _build_direct_draft,
     _canonicalize_character_references,
     _character_module_enabled,
     _direct_batch_matches_source,
@@ -73,6 +77,23 @@ class DirectModeTests(unittest.TestCase):
     def test_free_form_multiline_text_is_not_split_blindly(self):
         text = "\n".join(["镜头说明", "这一段没有明确的逐行边界"] * 8)
         self.assertIsNone(_direct_batch_rows(text, 1))
+
+    def test_labeled_storyboard_fallback_keeps_shot_boundaries_and_cast(self):
+        text = ('镜头1（0–4秒）\n拍摄主体：阿琴、阿福。\n景别：中景。\n'
+                '人物动作：阿琴看向阿福。\n台词：阿琴：“今天很安静。”\n\n'
+                '镜头2（4–7秒）\n拍摄主体：空镜。\n景别：全景。\n'
+                '人物动作：巷子空无一人。\n台词：无。')
+        characters = [SimpleNamespace(name=name) for name in ('阿琴', '阿福')]
+        limited = AsyncMock(side_effect=RuntimeError('429 SetLimitExceeded: usage limit exceeded'))
+        with patch('src.autogen_pipeline._run_director_agent', new=limited) as director:
+            scenes = asyncio.run(_build_direct_draft(
+                text, characters, SimpleNamespace(name='闽厝'), Mock(), None, director_factory=Mock(),
+            ))
+        self.assertIn('expected_dialogue', director.call_args.args[1])
+        self.assertEqual(['阿琴', '阿福'], sorted(scenes[0]['scene information']['who']))
+        first, second = scenes[0]['scene']
+        self.assertEqual(('阿琴', '今天很安静。'), (first['speaker'], first['content']))
+        self.assertEqual(('', 'scene', []), (second['speaker'], second['shot'], second['actions']))
 
     def test_local_direct_fallback_preserves_requested_act_count(self):
         scenes = _parse_plaintext_script("\n".join(f"旁白行{i}" for i in range(9)))

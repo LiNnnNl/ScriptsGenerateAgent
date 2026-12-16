@@ -75,64 +75,95 @@ const UI = {
     },
 
     // 显示成功结果
-    showSuccess(filename, actorsProfileFilename, positionFilename, warnings = [], positionPlanFilename = null, positionDetailFilename = null, cameraScriptFilename = null, estimatedDuration = null, title = null) {
+    showSuccess({
+        filename,
+        actors_profile_filename: actorsProfileFilename,
+        position_filename: positionFilename,
+        position_plan_filename: positionPlanFilename,
+        position_detail_filename: positionDetailFilename,
+        camera_script_filename: cameraScriptFilename,
+        estimated_duration: estimatedDuration,
+        title,
+        delivery,
+    }) {
         const resultPanel = document.getElementById('resultPanel');
         resultPanel.querySelector('.result-title').textContent = '生成完成！';
         const messageEl = document.getElementById('resultMessage');
         const durationEl = document.getElementById('resultDuration');
 
-        messageEl.textContent = title ? `片名：《${title}》 · 文件：${filename}` : `剧本：${filename}`;
-        if (estimatedDuration) {
-            const secs = estimatedDuration.estimated_duration_seconds;
-            const lowSecs = Math.max(0, secs - 30);
-            const highSecs = secs + 30;
-            const lowMin = Math.floor(secs / 60);
-            const highMin = Math.ceil((secs + 30) / 60);
-            const emptySecs = estimatedDuration.empty_shot_seconds || 0;
-            const emptyText = emptySecs ? `，空镜${emptySecs}秒` : '';
-            durationEl.textContent = `⏱ 估算时长：约 ${lowMin}-${highMin}分钟（对白${estimatedDuration.dialogue_lines}句，共${estimatedDuration.dialogue_chars}字${emptyText}）`;
+        if (delivery) {
+            messageEl.textContent = title ? `片名：《${title}》` : '四文件已生成';
+        } else {
+            messageEl.textContent = title ? `片名：《${title}》 · 文件：${filename}` : `剧本：${filename}`;
+        }
+        const secs = estimatedDuration?.estimated_duration_seconds;
+        if (Number.isFinite(secs) && secs >= 0) {
+            const { dialogue_lines: lines, dialogue_chars: chars, empty_shot_seconds: empty, silent_shot_seconds: silent } = estimatedDuration;
+            const estimate = secs < 60 ? `${secs} 秒` : `${Math.floor(secs / 60)}–${Math.ceil((secs + 30) / 60)} 分钟`;
+            const details = [];
+            if (Number.isInteger(lines) && lines >= 0 && Number.isInteger(chars) && chars >= 0) {
+                details.push(`对白 ${lines} 句，共 ${chars} 字`);
+            }
+            if (Number.isFinite(empty) && empty > 0) details.push(`空镜 ${empty} 秒`);
+            if (Number.isFinite(silent) && silent > 0) details.push(`无台词表演 ${silent} 秒`);
+            const breakdown = details.length ? `（${details.join('，')}）` : '';
+            durationEl.textContent = `⏱ 估算时长：约 ${estimate}${breakdown}`;
             durationEl.style.display = '';
         } else {
+            durationEl.textContent = '';
             durationEl.style.display = 'none';
         }
         resultPanel.style.display = 'block';
 
-        APP_STATE.currentFilename = filename;
+        APP_STATE.currentDelivery = delivery || null;
+        APP_STATE.currentFilename = delivery ? null : filename;
         APP_STATE.currentActorsProfileFilename = actorsProfileFilename || null;
         APP_STATE.currentPositionFilename = positionFilename || null;
         APP_STATE.currentPositionPlanFilename = positionPlanFilename || null;
         APP_STATE.currentPositionDetailFilename = positionDetailFilename || null;
         APP_STATE.currentCameraScriptFilename = cameraScriptFilename || null;
-        document.getElementById('downloadScriptJsonBtn').style.display = filename ? '' : 'none';
+        document.getElementById('downloadScriptJsonBtn').style.display = !delivery && filename ? '' : 'none';
 
         const actorsBtn = document.getElementById('downloadActorsBtn');
         if (actorsBtn) {
-            actorsBtn.style.display = actorsProfileFilename ? '' : 'none';
+            actorsBtn.style.display = !delivery && actorsProfileFilename ? '' : 'none';
         }
 
         const wordBtn = document.getElementById('downloadWordBtn');
-        if (wordBtn) wordBtn.style.display = filename ? '' : 'none';
+        if (wordBtn) wordBtn.style.display = !delivery && filename ? '' : 'none';
 
         const planBtn = document.getElementById('downloadPositionPlanBtn');
         if (planBtn) {
-            planBtn.style.display = positionPlanFilename ? '' : 'none';
+            planBtn.style.display = !delivery && positionPlanFilename ? '' : 'none';
             planBtn.disabled = !positionPlanFilename;
         }
 
         const detailBtn = document.getElementById('downloadPositionDetailBtn');
         if (detailBtn) {
-            detailBtn.style.display = positionDetailFilename ? '' : 'none';
+            detailBtn.style.display = !delivery && positionDetailFilename ? '' : 'none';
             detailBtn.disabled = !positionDetailFilename;
         }
 
         const cameraBtn = document.getElementById('downloadCameraScriptBtn');
         if (cameraBtn) {
-            cameraBtn.style.display = cameraScriptFilename ? '' : 'none';
+            cameraBtn.style.display = !delivery && cameraScriptFilename ? '' : 'none';
         }
 
         const zipBtn = document.getElementById('downloadSessionZipBtn');
         if (zipBtn) {
             zipBtn.style.display = APP_STATE.currentSessionId ? '' : 'none';
+        }
+        const files = document.getElementById('standardDeliveryFiles');
+        files.replaceChildren();
+        files.style.display = delivery ? '' : 'none';
+        document.getElementById('stageNextActions').style.display = delivery ? 'none' : '';
+        document.getElementById('downloadSessionZipLabel').textContent = delivery ? '下载全部（标准四文件）' : '打包下载全部';
+        for (const name of delivery?.members || []) {
+            const link = document.createElement('a');
+            link.className = 'download-btn download-btn-secondary';
+            link.href = API.sessionFileUrl(APP_STATE.currentSessionId, name);
+            link.textContent = name;
+            files.appendChild(link);
         }
     },
 
@@ -144,9 +175,9 @@ const UI = {
             document.getElementById('resultPanel').appendChild(panel);
         }
         panel.replaceChildren();
-        if (mode !== 'native-v2') return;
+        if (mode !== 'native-v2' && mode !== 'ground-preview') return;
         const note = document.createElement('p');
-        note.textContent = '新版走位规划已生成。Unity 验收状态及待处理问题请查看检查报告。';
+        note.textContent = mode === 'ground-preview' ? '已安排地面点位供预览。坐姿、跪姿和动画需适配后才可开拍。' : '新版走位规划已生成。Unity 验收状态及待处理问题请查看检查报告。';
         panel.appendChild(note);
         for (const warning of warnings.filter(item => item.code !== 'unity_pending')) {
             const issue = document.createElement('p');
@@ -1021,6 +1052,7 @@ const UI = {
             const beats = (scene['scene'] || []).map((beat, bi) => {
                 if (beat.speaker !== undefined) {
                     const isEmptyShot = this._isEmptyShotBeat(beat);
+                    const isSilent = this._isSilentBeat(beat);
                     const positions = (beat['current position'] || [])
                         .map(p => {
                             const pos = p.position;
@@ -1029,14 +1061,14 @@ const UI = {
                         }).join('　');
                     // 说话人下拉
                     const speakerOpts = [
-                        `<option value=""${isEmptyShot ? ' selected' : ''}>空镜</option>`,
+                        `<option value=""${isSilent ? ' selected' : ''}>${isSilent && !isEmptyShot ? '无台词表演' : '空镜'}</option>`,
                         ...sceneChars.map(c =>
                         `<option value="${this._esc(c)}"${c === beat.speaker ? ' selected' : ''}>${this._esc(c)}</option>`
                         )
                     ].join('');
                     const actionsHtml = isEmptyShot ? '' : this._renderActionEditor(si, bi, beat.actions || [], sceneChars, actionsFlat);
                     const shotHtml    = this._renderShotSelects(si, bi, beat);
-                    const durationHtml = isEmptyShot ? `
+                    const durationHtml = isSilent ? `
                         <div class="sv-empty-shot-meta">
                             <span class="sv-label">时长</span>
                             <input type="number" min="0.001" step="any" class="sv-duration-input" data-scene="${si}" data-beat="${bi}"
@@ -1052,7 +1084,7 @@ const UI = {
                         </div>
                         <textarea class="sv-content sv-editable"
                             data-scene="${si}" data-beat="${bi}" data-field="content"
-                            rows="${isEmptyShot ? '2' : '3'}" placeholder="${isEmptyShot ? '空镜不填写对白，可在镜头描述中写画面...' : '对话内容...'}"></textarea>
+                            rows="${isSilent ? '2' : '3'}" placeholder="${isSilent ? '画面和表演说明...' : '对话内容...'}"></textarea>
                         ${durationHtml}
                         ${shotHtml}
                         ${actionsHtml}
@@ -1132,11 +1164,21 @@ const UI = {
         return [...set];
     },
 
-    _isEmptyShotBeat(beat) {
+    _isSilentBeat(beat) {
         return beat
             && beat.speaker !== undefined
             && !beat.move
             && String(beat.speaker || '').trim() === '';
+    },
+
+    _isEmptyShotBeat(beat) {
+        if (!this._isSilentBeat(beat)) return false;
+        const text = `${beat.content || ''}\n${beat.shot_description || ''}`;
+        if (beat.shot === 'object' || /(?:^|\n)\s*(?:【空镜】|空镜\s*[:：]|拍摄主体\s*[:：]\s*(?:空镜|无(?:人物)?)[。\s]|无人入镜)/.test(text)) return true;
+        if ((beat.actions || []).some(row => row.character && (row.state || row.motion_detail))) return false;
+        const words = new Set(text.match(/[A-Za-z0-9_]+/g) || []);
+        return !(beat['current position'] || []).some(({character}) => character &&
+            (/^[A-Za-z0-9_]+$/.test(character) ? words.has(character) : text.includes(character)));
     },
 
     _buildEmptyShotBeat(data, si) {
@@ -1220,10 +1262,11 @@ const UI = {
                     ${sceneChars.map(c => `<option value="${this._esc(c)}"${c === act.character ? ' selected' : ''}>${this._esc(c)}</option>`).join('')}
                 </select>
                 <select class="sv-action-name" data-scene="${si}" data-beat="${bi}" data-ai="${ai}">
+                    ${act.action ? '' : '<option value="" selected>动画待补</option>'}
                     ${actionsFlat.map(a => `<option value="${this._esc(a.trigger)}"${a.trigger === act.action ? ' selected' : ''} title="${this._esc(a.description || a.trigger)}">${this._esc(labelMap[a.trigger] || this._actionLabel(a))}</option>`).join('')}
                 </select>
                 <button class="sv-del-action" data-scene="${si}" data-beat="${bi}" data-ai="${ai}">✕</button>
-                <div class="sv-action-preview">${this._esc(selected?.description || '暂无动作说明')}</div>
+                <div class="sv-action-preview">${this._esc(selected?.description || act.motion_detail || '暂无动作说明')}</div>
             </div>`;
         }).join('');
 
@@ -1496,7 +1539,7 @@ const UI = {
                         const shotMeta = [shot, anchors ? `锚点 ${anchors}` : '', camera].filter(Boolean).join(' · ');
                         return `
                         <div class="ob-beat ob-dialogue${isEmptyShot ? ' ob-empty-shot' : ''}">
-                            <span class="ob-speaker">${isEmptyShot ? '空镜' : this._esc(beat.speaker)}</span>
+                            <span class="ob-speaker">${isEmptyShot ? '空镜' : this._esc(beat.speaker || '无台词表演')}</span>
                             <span class="ob-content">${this._esc(isEmptyShot ? `${beat.duration ?? 5}秒` : content)}</span>
                             ${shotMeta ? `<div class="ob-beat-meta">镜头：${this._esc(shotMeta)}</div>` : ''}
                             ${actions ? `<div class="ob-beat-meta">动作：${this._esc(actions)}</div>` : ''}
@@ -1724,11 +1767,17 @@ const UI = {
                 ? `<div class="history-session-error" title="${this._attr(message)}">${this._esc(message)}</div>`
                 : '';
 
-            const loadBtn = scriptFile
+            const loadBtn = s.delivery
+                ? `<button class="history-action-btn" onclick="openHistoryDelivery('${this._attr(s.session_id)}')">查看结果</button>`
+                : scriptFile
                 ? `<button class="history-action-btn" onclick="loadHistoryScript('${scriptFile}')">加载剧本</button>`
                 : '';
-            const wordBtn = scriptFile
+            const wordBtn = scriptFile && !s.delivery
                 ? `<button class="history-action-btn" onclick="API.downloadWord('${scriptFile}')">下载 Word</button>`
+                : '';
+            const standardLabel = s.delivery?.preview ? '下载全部（点位待验收）' : '下载全部（标准四文件）';
+            const standardBtn = s.delivery
+                ? `<button class="history-action-btn" onclick="API.downloadSessionZip('${this._attr(s.session_id)}')">${standardLabel}</button>`
                 : '';
             const refillBtn = `<button class="history-action-btn" onclick="refillHistoryForm('${s.session_id}')">一键复填</button>`;
 
@@ -1743,7 +1792,7 @@ const UI = {
   </div>
   <div class="history-session-time">${dt}</div>
   ${errorText}
-  <div class="history-session-actions">${refillBtn}${loadBtn}${wordBtn}${files.characters ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.characters)}')">下载角色档案</button>` : ''}${scriptFile ? `<button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','positions')">生成点位</button><button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','camera')">生成镜头</button>` : ''}${files.position_bundle ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.position_bundle)}')">走位交付包</button>` : ''}</div>
+  <div class="history-session-actions">${standardBtn}${refillBtn}${loadBtn}${wordBtn}${files.characters ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.characters)}')">下载角色档案</button>` : ''}${scriptFile ? `<button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','positions')">生成点位</button><button class="history-action-btn" onclick="useHistoryForStage('${this._attr(s.session_id)}','camera')">生成镜头</button>` : ''}${files.position_bundle ? `<button class="history-action-btn" onclick="API.downloadFile('${this._attr(files.position_bundle)}')">走位交付包</button>` : ''}</div>
 </div>`;
         }).join('');
     }

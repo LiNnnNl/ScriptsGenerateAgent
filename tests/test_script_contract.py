@@ -160,15 +160,34 @@ class ScriptContractTests(unittest.TestCase):
             def put_event(self, event):
                 pass
         data = sample()
-        data[0]['scene'][0]['actions'] = [{'character': 'A', 'state': 'standing', 'action': 'Invented'}]
+        data[0]['scene'][0]['actions'] = [{'character': 'A', 'state': 'sitting', 'action': 'sitting_turn_head1.fbx'}]
         async def repair(agent, prompt):
-            self.assertIn('candidates', prompt)
+            self.assertIn('POSTURE_CONTINUITY', prompt)
             event = copy.deepcopy(data[0]['scene'][0])
             event['content'] = 'changed'
             return {'event_repairs': [{'act_index': 0, 'event_index': 0, 'event': event}]}
         with patch('src.autogen_pipeline._run_stage_agent_json_object', repair):
             with self.assertRaisesRegex(ValueError, '对白'):
                 asyncio.run(_enforce_contract(data, self.loader, Bridge(), {0: self.loader.get_scene_by_id('Auditorium')}, 1, ['A'], 1))
+
+    def test_optional_invalid_action_is_repaired_before_model_repair(self):
+        from types import SimpleNamespace
+        from src.autogen_pipeline import _enforce_contract
+
+        data = sample()
+        data[0]['initial position'][0]['state'] = 'sitting'
+        data[0]['scene'][0]['actions'] = [{'character': 'A', 'state': 'sitting', 'action': 'Standing Arguing 2',
+                                            'motion_detail': 'A turns her head while seated.'}]
+        bridge = SimpleNamespace(put_event=lambda event: None)
+        with patch('src.autogen_pipeline._run_stage_agent_json_object', side_effect=AssertionError('no model repair')):
+            proposed, report = asyncio.run(_enforce_contract(data, self.loader, bridge,
+                {0: self.loader.get_scene_by_id('Auditorium')}, 1, ['A'], 1))
+        self.assertTrue(report['valid'])
+        self.assertEqual('ACTION_FALLBACK', report['warnings'][0]['code'])
+        selected = proposed[0]['scene'][0]['actions'][0]
+        self.assertEqual('sitting_turn_head1.fbx', selected['action'])
+        self.assertEqual('A turns her head while seated.', selected['motion_detail'])
+        self.assertEqual('你来了。', proposed[0]['scene'][0]['content'])
 
     def test_normal_mode_repair_can_fill_only_invalid_empty_dialogue(self):
         from src.autogen_pipeline import _enforce_contract

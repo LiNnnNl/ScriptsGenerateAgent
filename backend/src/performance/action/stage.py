@@ -1,6 +1,8 @@
 import copy
 
-from ...resource_loader import POSTURE_TRANSITION_TARGETS
+from ...resource_loader import ACTION_POSTURE_LABELS, POSTURE_TRANSITION_TARGETS
+from ...action_fallback import ActionCatalog
+from ...scene_segments import is_empty_shot
 from ..context import build_event_context
 from .rules import SYSTEM_PROMPT
 
@@ -9,13 +11,13 @@ class ActionSelectionStage:
     """Select final action IDs without exposing the full script to the model."""
 
     WINDOW_SIZE = 8
-
     def __init__(self, script, resource_loader, llm_client, progress_callback=None):
         self.script = copy.deepcopy(script)
         self.actions = list(resource_loader.actions if hasattr(resource_loader, "actions") else resource_loader)
         self.client = llm_client
         self.progress_callback = progress_callback
-        self.actions_by_id = {action.action_id: action for action in self.actions}
+        self.catalog = ActionCatalog(self.actions)
+        self.warnings = []
 
     def run(self):
         for act_index, scene_obj in enumerate(self.script):
@@ -28,11 +30,11 @@ class ActionSelectionStage:
             }
             beats = scene_obj.get("scene", [])
             for beat in beats:
-                if isinstance(beat, dict) and "move" not in beat and beat.get("speaker") == "":
+                if is_empty_shot(beat):
                     beat["actions"] = []
             selectable = [
                 index for index, beat in enumerate(beats)
-                if isinstance(beat, dict) and "move" not in beat and beat.get("speaker") != ""
+                if isinstance(beat, dict) and "move" not in beat and not is_empty_shot(beat)
             ]
             cursor = 0
             while cursor < len(beats):
@@ -42,7 +44,7 @@ class ActionSelectionStage:
                 for event_index in range(cursor, min(cursor + self.WINDOW_SIZE, len(beats))):
                     self._advance_states(beats[event_index], states)
                 cursor += self.WINDOW_SIZE
-        return {"script": self.script}
+        return {"script": self.script, "warnings": self.warnings}
 
     def _run_window(self, act_index, scene_obj, event_indices, states):
         who = list((scene_obj.get("scene information") or {}).get("who") or states)
@@ -93,10 +95,11 @@ class ActionSelectionStage:
         for event_index in event_indices:
             beat = scene_obj["scene"][event_index]
             original = beat.get("actions", []) if isinstance(beat.get("actions"), list) else []
+            original_by_character = {action.get("character"): action for action in original}
             locked = [copy.deepcopy(action) for action in original if action.get("action") in POSTURE_TRANSITION_TARGETS]
             locked_characters = {action.get("character") for action in locked}
             interaction_by_character = {
-                action.get("character"): copy.deepcopy(action.get("then-interact"))
+                action.get("character"): action
                 for action in original if action.get("then-interact") is not None
             }
             selected = []
@@ -105,23 +108,33 @@ class ActionSelectionStage:
                 if not isinstance(item, dict):
                     raise ValueError("ActionSelectionAgent actions must be objects")
                 character = item.get("character")
-                action_id = item.get("action")
                 if character not in who or character in seen or character in locked_characters:
                     raise ValueError(f"ActionSelectionAgent returned invalid or duplicate character: {character}")
-                action = self.actions_by_id.get(action_id)
+                seen.add(character)
+                action_id = item.get("action")
                 state = simulated_states.get(character, "standing")
-                if action is None or not self._is_compatible(action, state) or action_id in POSTURE_TRANSITION_TARGETS:
-                    raise ValueError(f"ActionSelectionAgent returned incompatible action {action_id!r} for {character!r} in {state!r}")
+                action = self._compatible_action(action_id, state)
+                motion_detail = str(item.get("motion_detail") or "").strip()
+                if action is None:
+                    interaction = interaction_by_character.get(character)
+                    previous = interaction or original_by_character.get(character, {})
+                    motion_detail = str(previous.get("motion_detail") or "").strip()
+                    action = self._compatible_action(previous.get("action"), state) or self.catalog.replacement(
+                        action_id, state, motion_detail or str(beat.get('shot_description') or ''))
+                    if action is None and interaction is not None and self.actions:
+                        raise ValueError(f"第 {act_index + 1} 幕第 {event_index + 1} 个镜头的角色 {character} 缺少兼容动作，无法保留该动作关联的交互。")
+                    self._warn_fallback(act_index, event_index, character, state, action_id, action)
+                    if action is None and interaction is None and not motion_detail:
+                        continue
                 entry = {
                     "character": character,
                     "state": state,
-                    "action": action_id,
-                    "motion_detail": str(item.get("motion_detail") or "").strip(),
+                    "action": action.action_id if action else "",
+                    "motion_detail": motion_detail,
                 }
                 if character in interaction_by_character:
-                    entry["then-interact"] = interaction_by_character[character]
+                    entry["then-interact"] = copy.deepcopy(interaction_by_character[character]["then-interact"])
                 selected.append(entry)
-                seen.add(character)
             missing_interactions = set(interaction_by_character) - seen - locked_characters
             if missing_interactions:
                 raise ValueError(
@@ -137,6 +150,24 @@ class ActionSelectionStage:
                     simulated_states[character] = target
             beat["actions"] = selected
         self._emit("success", "action_selection", f"已完成第 {act_index + 1} 幕 {len(event_indices)} 个镜头的动作选择")
+
+    def _compatible_action(self, action_id, state):
+        if isinstance(action_id, str) and action_id not in POSTURE_TRANSITION_TARGETS:
+            return self.catalog.compatible(action_id, state)
+        return None
+
+    def _warn_fallback(self, act_index, event_index, character, state, action_id, action):
+        location = f"第 {act_index + 1} 幕第 {event_index + 1} 个镜头"
+        posture = ACTION_POSTURE_LABELS.get(state, state)
+        requested = f"「{action_id[:120]}」" if isinstance(action_id, str) and action_id else "无效动作编号"
+        outcome = f"已改用「{action.action_id}」" if action else "已保留剧本描述并跳过该角色的动画"
+        message = f"{location}，{character} 的{posture}无法使用{requested}，{outcome}。"
+        self.warnings.append({
+            "path": f"$[{act_index}].scene[{event_index}].actions",
+            "code": "ACTION_FALLBACK",
+            "message": message,
+        })
+        self._emit("warning", "action_fallback", message)
 
     @staticmethod
     def _public_action(action):
@@ -171,11 +202,6 @@ class ActionSelectionStage:
             target = POSTURE_TRANSITION_TARGETS.get(action.get("action"))
             if action.get("character") and target:
                 states[action["character"]] = target
-
-    @staticmethod
-    def _is_compatible(action, state):
-        checker = getattr(action, "is_compatible_with_state", None)
-        return checker(state) if callable(checker) else state in getattr(action, "compatible_states", [])
 
     def _emit(self, level, phase, message):
         if self.progress_callback:

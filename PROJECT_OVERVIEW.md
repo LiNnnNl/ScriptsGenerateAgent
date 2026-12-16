@@ -147,26 +147,22 @@ Pipeline 持有阶段顺序、重试、模型路由、资源和最终合同；`b
    - direct_mode 分支：`DirectorAgent_Direct` 经 `_build_direct_draft` 把用户剧本结构化；JSON 输入仍直接解析，超过 8 条且具有明确逐行边界的对白/编号分镜按事件数和字符预算双重切批，以代码生成的 `source_event_id` 校验数量、顺序和原文后合并。自由格式文本不盲拆。
    - 导演 Word 模式：识别到超过 12 个 `S01` 式镜号时，`ShotPlanAgent` 先规划镜号到幕的连续归属，再按 6-8 镜头批量补全；每批经 NDJSON 回传预览，后端按镜号顺序合并。
 5. **时长估算**：按对白字数 + 行数估算影片秒数。
-6. **位置兜底**：`_extract_position_files` 从剧本直接抽 position_plan/detail（无 LLM，摄影未开启时的兜底；摄影默认开启故通常被覆盖）。
-7. **摄影指导**（默认启用，`run_cinematography_pipeline`，详见 §5）：逐幕跑三阶段，产出 camera_script 与含坐标的 position_plan/detail，并回填镜头字段重写剧本。
-8. **表演设计**（`run_performance_pipeline`）：ActionSelectionAgent 与 ExpressionSelectionAgent 分别按最多 8 镜头的窗口处理；代码只发送本专项字段、自然语言剧情描述、摄影生成的画面描述及合法资源候选，严格按 `act_index/event_index` 回填，不能改对白、镜头、站位或事件结构。不兼容现有角色的表情库不会调用模型，而是保持禁用。
-9. **演员档案**：从最终剧本提取出现的角色，匹配 `characters_resource.json`（`gameobject_name` 必须来自资源库，缺失时 `_find_fallback_gameobject_name` 按名称/性别近似兜底）→ `actors_profile.json`。
-10. **最终发布**：产物先进入 `outputs/.pending/<run>/`；统一合同和跨文件引用校验通过后原子移动到 `outputs/`。
-11. **注册 session**：请求开始即登记 `running` 与输入快照；异常改为 `failed`，成功后写入标题、产物索引并发出 `success` 事件。
+6. **摄影指导**。`run_cinematography_pipeline` 逐幕跑三阶段，为开拍交付计算角色点位和摄影参数。
+7. **表演设计**。动作和表情 Agent 按 `act_index/event_index` 回填各自字段。每批最多处理 8 个镜头，应用真实资源库中的动作和表情。
+8. **演员档案**。按最终剧本的出场角色生成档案，使用 `characters_resource.json` 的模型映射。
+9. **最终发布**。`outputs/.pending/<run>/` 中的四份标准 JSON 通过合同和引用校验后发布。结果页与历史记录都下载[开拍四文件 ZIP](docs/script_contract.md#开拍四文件导出)。
+10. **注册会话**。请求开始即登记 `running` 与输入快照。校验通过后写入产物索引并发出 `success`，异常记录为 `failed`。
 
-### 4.3 产出文件（`backend/outputs/`，`{ts}` = 时间戳）
+### 4.3 开拍产出（`backend/outputs/deliveries/<run_id>/files/`）
 
 | 文件 | 内容 |
 |------|------|
-| `script_{ts}.json` | 剧本主文件（scene_obj 数组，含 beats + 站位描述 + 镜头字段） |
-| `camera_script_{ts}.json` | 镜头脚本（每个事件的镜头参数） |
-| `actors_profile_{ts}.json` | 演员档案（name/gender/gameobject_name/appearance/traits…） |
-| `position_plan_{ts}.json` | 站位规划（`where`/`groups`/`singles`，含 region/lookat） |
-| `position_detail_{ts}.json` | 站位详情（更细的 neartarget 等） |
-| `validation_{ts}.json` | 最终合同与跨文件引用的错误/警告报告 |
-| `CinematographyStages/` | 摄影各阶段中间产物（调试用） |
+| `script.json` | 主剧本、语言轨道、表演、移动和在场点位 |
+| `spatial_solution.json` | 4.0 空间解、世界坐标、身体旋转和可执行状态 |
+| `camera_script.json` | 按剧本事件对应的镜头序列 |
+| `actors_profile.json` | 出场角色档案和真实模型映射 |
 
-position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"scenes":[幕1, 幕2, ...]}`。
+多幕按 `act_001/` 等目录交付。校验报告和原生走位复用资料保存在 `support/`，开拍 ZIP 包含 `files/` 的内容。
 
 ---
 
@@ -177,11 +173,13 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 - 先从默认场景构建 `base_scene_info`（`get_scene_info_json`，含文件名模糊匹配），多场景时按场景 id 缓存各自的 scene_info。
 - **逐幕循环**（`for scene_obj in script`）：
   - **Stage 1 `ShotPlanningStage`**：补镜头描述。
-  - **Stage 2 `CinematographyPositionStage`**：按 `act_scene_map[幕序号]` 选择本幕锚点，分组 → 规划 `region` + `neartarget` → `CoordinateSkill` 用锚点坐标 + `LayoutLib`（按人数选站位方式）算出 x/y/z。产出 position_plan/detail；失败时禁止发布不完整结果。
+  - **Stage 2 `CinematographyPositionStage`**：按 `act_scene_map[幕序号]` 选择本幕锚点，分组 → 规划 `region` + `neartarget` → `CoordinateSkill` 将锚点和 `LayoutLib` 的 XZ 偏好映射到同区域的真实 NavMesh 候选，完整 XYZ 取 `nav_position`，保留 `region_id`、`cell_id` 和楼层。`positioning/grounding.py` 只读加载配置绑定或 `resources/scene_exports/<scene_id>/` 下的 ScenePackage，缺失时停止，不把物体锚点或网格中心的 Y 当作脚底高度。`positioning/facing.py` 在最终坐标上计算世界身体朝向，优先规划目标、其次移动方向，再沿用人物已有朝向或默认 +Z。产出 position_plan/detail；失败时禁止发布不完整结果。
   - **Stage 3 `CameraPlanningStage`**：生成镜头计划。
   - 冲突修复：备份/还原 move 节点的 `shot:"scene"`、归一化 `shot_blend` 为运行时的 `cut/blend/easein`、按脚本 `where` 覆盖 `scene_info.where`。
 - 循环后构建 `camera_script` 并用 schema 校验；失败则对失败的幕重试 Stage 3 一次。
-- 落盘 camera_script、position_plan、position_detail；多幕位置文件使用 `scenes` 数组完整保留每幕结果。
+- 完整生成在内存中使用摄影中间计划和坐标，发布端用这些数据生成标准镜头文件和空间解。
+- 新原生任务也检查点位的网格归属及 NavMesh 高度，超出 Unity 既有 0.12 米垂直校正范围时停止发布，原始四文件与哈希保持不变。标准空间解导出保留 `placement_mode`、楼层、身体朝向空间和原生 Unity 验证绑定，避免导出时丢失地面模式。
+- 所有新空间解包括地面预览都必须有非空的三数值 `rotation` 和 `root_rotation_space="body_facing_world"`。方向采用 +Z=0°、+X=90°、模型补偿 0，兼容推断依据记录在 `rotation_source`；标准交付在写文件前再次检查，缺失时不发布。
 
 职责边界：`cinematography/camera/` 独立拥有 Stage 1/3 代码与全部镜头生成规则；`cinematography/positioning/` 独立拥有 Stage 2、坐标计算与全部点位生成规则。上层包只编排阶段、执行最终校验和发布，旧模块路径仅转发导入。
 
@@ -206,7 +204,7 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 - **character beat**：`shot="character"` + `shot_blend` + `shot_type` + `Follow(0/1)` + `motion_detail`（必填，英文动作细节）。
 - **object beat**：`shot="object"` + `target` + `target_anchor` + 物体专用 `shot_type`；target 从当前场景 `scene_markers.name` 选择，不输出 `target_position`。
 - **scene beat**：`shot` + `shot_blend` + `camera`。
-- **无说话人事件**：非 move 且 speaker=""，content 保留原文或“无台词”，duration 为正数秒默认 5，actions=[]。普通空镜的中间 shot=scene；最终主剧本不含摄影参数，由独立 camera_script 承载。统一由 scene_segments.py 保护，文学审查及人物镜头分配跳过。
+- **无说话人事件**：非 move 且 speaker=""，content 保留画面原文，duration 为正数秒默认 5。无台词表演保留角色动作和人物镜头。环境空镜使用 actions=[] 和场景机位。独立 camera_script 承载镜头参数。
 - **move**：角色移动。对齐下游 `ExecuteMoveEvent` 两种形态：①**基础移动**（只走不说）`{move:[{character, destination}]}`，move 可单对象或数组（多人同移），移动者**不写 action**（走路由系统驱动）；②**边走边说**——在 move 事件**顶层**加 `speaker`/`content`（+可选 emotion），说话人须为真实角色、非 default。落盘 `script` 的 move 事件镜头字段已剥离至 `camera_script`（沿用场景固定机位）。
 - 合法值：`VALID_SHOT_TYPE`（全景/中景/中近景/近景/仰拍/俯拍…）、`VALID_SHOT_BLEND`（运行时归一为 `cut/blend/easein`）、`VALID_LAYOUTS`（two_person/L_shape/triangle/line/square/arc/cluster/layered）。
 
@@ -215,9 +213,10 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 | 数据源 | 性质 | 用途 |
 |--------|------|------|
 | cinematography/scene_info/*.json anchors/scene_markers | 带真实 x/y/z 坐标的物品锚点，唯一权威 | 摄影算角色坐标；scene_markers.name 也是物体镜头 target 候选 |
+| ScenePackage cells[].nav_position | 已验证可站立的导航采样，包含区域、网格和楼层引用 | 人物根点 XYZ；物体锚点高度不作为角色地面高度 |
 | scenes_resource.json valid_positions（Position 1~N） | 无坐标的逻辑槽，含 number/name/description | 导演点位菜单、同框约束、校验与元数据生成 |
 
-- **角色坐标全部由摄影 Stage2 计算**（region+neartarget → CoordinateSkill + LayoutLib）。`Position N` 本身不带坐标。
+- **角色坐标全部由摄影 Stage2 计算**（region+neartarget → CoordinateSkill + LayoutLib 选点偏好 → NavMesh 采样 XYZ）。`Position N` 本身不带坐标。
 - `Position N` 继续作为剧本引用和 Unity 查找使用的稳定技术 ID；面向创作与界面展示统一使用“序号 · 名称”，悬停或详情区域展示 `description`。
 - 锚点是场景中**标志性物体（雕像/树/石柱…）的坐标，不是角色站立点**——导演只为站位选「区域名」，坐标交给摄影。
 - 可用性由 `scene_info/*.json` 是否存在决定；前端禁用无锚点场景，后端再次校验。不要在代码或文档中硬编码可用场景数量。
@@ -279,7 +278,7 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 - `act_scenes: [sceneId, ...]` 按数组下标指定每幕场景；缺失、越界或不在池中的值回退到池中第一个场景。
 - 前端只允许选择具备 `scene_info` 锚点的场景；后端仍会校验，避免绕过 UI 后生成无坐标产物。
 - 创意会议和角色生成参考整个场景池；Director 按幕收到对应场景与区域；代码确定性覆盖每幕 `scene information.where`。
-- 摄影通过 `act_scene_map` 按幕选择锚点并缓存 scene_info；多幕 position_plan/detail 用 `scenes` 数组保存全部幕。
+- 摄影通过 `act_scene_map` 按幕选择锚点并缓存 scene_info，每幕产出各自的空间解与镜头事件。
 - 不传新字段时保持单场景旧行为。当前角色池跨幕复用；“每幕独立换角色”尚未实现。
 
 直接模式会按 `act_count` 整理输入，但用户自由文本中的位置仍只是偏好，最终只能落到所选场景已有锚点。
@@ -301,6 +300,8 @@ position_plan/detail 在单幕时直接输出对象；多幕时统一输出 `{"s
 线上默认由 `backend/position_agent.json` 选择 native-v2，详细部署与验证见 [新版走位接入说明](docs/position_agent_v2.md)。以下原有流程说明中的旧 Stage2 和位置输出，只描述兼容代码。
 
 新版仍先创作/结构化并校验剧本，再生成画面描述，将每幕转换成独立叙事输入，交给外部 `agent_runner`。新版输出不可变的四文件：剧本、Blocking 状态、空间坐标与身体朝向、注视计划。摄影读取已批准的站位状态规划镜头，`target_position` 是本幕的 `placement_id`，不再是旧 Position 槽。旧 Position 数据只存在于上游编辑稿，不进入新版正式剧本。所有字段引用、原始对白、文件哈希和发布门槛必须通过校验后才能下载。
+
+缺少坐姿或跪姿支撑时，`position_preview.py` 从本场景有效的地面导航点安排预览。剧本与镜头仍可下载，预览保持未验收，并保留原表演说明。普通动作的兼容替换在站位审核前完成。
 
 服务从数据盘的 `inputs/scenes` 读取 `MinNan` 和 `LotusTown` 的 ScenePackage。其他场景在配置绑定完整导出后可选择。原始锚点资源保留。所有模型阶段使用上传配置里的 GLM 凭证，服务读取私密文件，不在仓库保存密钥。
 

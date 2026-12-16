@@ -11,6 +11,7 @@ character_generation_user_prompt = """请为以下场景创作 {character_count}
 - 输出恰好 {character_count} 位角色
 - 每个角色对象必须且只能包含以上 10 个字段，字段名大小写完全一致
 - gameobject_name 必须从「可用角色模型列表」中选取；列表非空时不得留空，不得抄示例模型名
+- 姓名与资源库角色同名时，必须使用该姓名对应的 gameobject_name；自由创作的新姓名才从模型列表中选择合适的模型
 - important_relationships 中每条必须包含 object 和 relationship 两个字段
 - 不知道的字段填空字符串，不要省略字段
 - background 要有故事性，控制在 30–120 字；其余文字字段简洁，每项不超过 60 字

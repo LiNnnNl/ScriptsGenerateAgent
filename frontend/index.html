@@ -307,10 +307,11 @@
                     </button>
                     <button class="download-btn download-btn-primary" id="downloadSessionZipBtn" style="display:none;">
                         <span>📦</span>
-                        <span>打包下载全部</span>
+                        <span id="downloadSessionZipLabel">打包下载全部</span>
                     </button>
                 </div>
-                <div class="stage-next-actions">
+                <div class="download-btn-group" id="standardDeliveryFiles" style="display:none;"></div>
+                <div class="stage-next-actions" id="stageNextActions">
                     <button type="button" class="download-btn download-btn-secondary" id="nextPositionsBtn">用此剧本生成点位</button>
                     <button type="button" class="download-btn download-btn-secondary" id="nextCameraBtn">用此结果生成镜头</button>
                 </div>
@@ -354,10 +355,10 @@
         </footer>
     </div>
 
-    <script src="js/config.js?v=20261112-stages"></script>
-    <script src="js/api.js?v=20261202-errors"></script>
-    <script src="js/ui.js?v=20261202-errors"></script>
+    <script src="js/config.js?v=20261215-neon"></script>
+    <script src="js/api.js?v=20261208-delivery"></script>
+    <script src="js/ui.js?v=20261208-delivery"></script>
     <script src="js/local-projects.js"></script>
-    <script src="js/main.js?v=20261202-errors"></script>
+    <script src="js/main.js?v=20261208-delivery"></script>
 </body>
 </html>
